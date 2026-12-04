@@ -408,6 +408,21 @@ def kill_children():
         _kill_group(p)
 
 
+def _kill_and_reap(p):
+    """Kill a child's group and reap it, for an EXCEPTIONAL exit, before it is unregistered.
+
+    `finally: _CHILDREN.discard(p)` ran on KeyboardInterrupt too, so the atexit
+    `kill_children` no longer saw the child: a Ctrl-C or SIGTERM during a codex synthesis
+    exited 130 in 0.26 s with the judge still running on quota. Found by the 2026-12-04
+    self-audit."""
+    if p.poll() is None:
+        _kill_group(p)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass        # SIGKILLed but not yet reaped (D state); nothing more we can do
+
+
 def run_judge(cmd, timeout, capture_output=False, **kw):
     """subprocess.run for a judge: the child leads its own process group, and a timeout
     kills the GROUP.
@@ -427,6 +442,9 @@ def run_judge(cmd, timeout, capture_output=False, **kw):
         _kill_group(p)
         out, err = p.communicate()
         raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    except BaseException:
+        _kill_and_reap(p)
+        raise
     finally:
         _CHILDREN.discard(p)
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
@@ -856,9 +874,13 @@ def result(name, status, text, secs, meta=None):
     I first wired `note_limit` into the codex path only. nemotron then came back
     `unavailable` from the opencode path and nothing recorded it, so `limits.json` knew
     about exactly one judge: a fix applied to an instance rather than to the class it
-    belonged to, for the third time in one session. Every judge that reports itself
-    unavailable is rate-limited or overloaded, whatever transport carried the news, so the
-    accounting belongs where they all converge.
+    belonged to, for the third time in one session. A usage or rate limit can arrive
+    through any transport, so the accounting belongs where they all converge.
+
+    Only a LIMIT is recorded, not every `unavailable`. "This judge cannot receive images",
+    a failed vision check and a finish-reason-length cutoff are `unavailable` too, and
+    recording them made the next run print "NOTE <judge> hit a usage limit" for a judge
+    whose quota was fine. Found by the 2026-12-04 self-audit.
     """
     meta = meta or {}
     text = clean_judge_text(text)
@@ -872,9 +894,11 @@ def result(name, status, text, secs, meta=None):
         # classification stay a separate, optional judgement on top.
         _m = _RESET_HINT.search(text or "")
         reset = _m.group(1).strip() if _m else None
-        # A provider that says "unavailable" without saying why is still worth recording;
-        # the message is stored verbatim either way and the reset hint is best-effort.
-        note_limit(name, text, reset or meta.get("reset_hint"))
+        # A limit is the phrase list, the transport's own limit flag, or the provider
+        # naming a time to come back. The message is stored verbatim; the next run prints
+        # it rather than asserting what kind of limit it was.
+        if limited or meta.get("limit") or reset or meta.get("reset_hint"):
+            note_limit(name, text, reset or meta.get("reset_hint"))
         if limited and "limit" not in meta:
             meta = {**meta, "limit": True, "reset_hint": reset, "provider_said": text}
     return {"name": name, "status": status, "text": text, "secs": round(secs, 1), "meta": meta}
@@ -981,6 +1005,19 @@ PROVIDER_UNAVAILABLE = {408: "provider request timeout", 429: "rate limited",
                         504: "gateway timeout", 520: "provider returned nothing",
                         522: "provider connection timed out", 524: "provider timed out",
                         529: "overloaded"}
+# A provider status quoted in a CLI's error TEXT ("unexpected status 503 Service
+# Unavailable"). Only PROVIDER_UNAVAILABLE codes are taken from it; anything else stays on
+# the caller's default, which is `harness`.
+_STATUS_IN_TEXT = re.compile(r"\b(?:status(?:\s+code)?|HTTP(?:/[\d.]+)?)\s*[:=]?\s*(\d{3})\b",
+                             re.I)
+
+
+def provider_unavailable_status(text):
+    """The PROVIDER_UNAVAILABLE status a free-text error names, else None."""
+    for m in _STATUS_IN_TEXT.finditer(text or ""):
+        if int(m.group(1)) in PROVIDER_UNAVAILABLE:
+            return int(m.group(1))
+    return 529 if re.search(r"\boverloaded\b", text or "", re.I) else None
 
 
 def _classify_error(name, err, secs, meta, peers=1):
@@ -1020,11 +1057,14 @@ DIFF_MAX_CHARS = 400_000
 
 EXIT_CODES_HELP = """\
 exit codes:
-  0   every judge answered
+  0   at least one judge answered and none failed on our side (judges that refused, were
+      unavailable or stopped partway are named in the report)
   1   usage, config, or a failure of this program
   2   --file could not be read
   3   --check: at least one judge failed to answer at all (our plumbing, not the model)
   4   degraded panel: at least one judge never ran (our failure, not a refusal)
+  5   no judge produced an answer: every one refused, was unavailable, stopped partway
+      or never ran (wins over 4); the report says why for each
   7   --diff: not a git repository, git failed, or the diff is too large
   8   --diff: nothing uncommitted to review
   9   the opencode agent is not verified read-only, or the reviewed tree carries opencode
@@ -1298,6 +1338,15 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                                   + (f" -- resets {reset}" if reset else "")
                                   + f". Provider said: {said}", time.time() - t0,
                                   {"limit": True, "reset_hint": reset, "provider_said": said})
+                # A provider 5xx/overload goes through the SAME map as the opencode path.
+                # It was `harness` here and `unavailable` there for one 503, so a provider
+                # outage read as our bug on codex alone. Found by the 2026-12-04 self-audit.
+                _said = said or r.stderr.strip()[:500]
+                _st = provider_unavailable_status(_said)
+                if _st:
+                    _err = {"name": f"codex exec exited {r.returncode}: provider status",
+                            "status": _st, "message": _said}
+                    return _classify_error(name, _err, time.time() - t0, {}, peers)
                 # Ambiguous exits default to `harness`: see classification note above.
                 return result(name, "harness", f"codex exec exited {r.returncode}: "
                               f"{said or r.stderr.strip()[:500]}", time.time() - t0)
@@ -1498,6 +1547,9 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                     elif ev.get("type") == "result":
                         d = ev
                 p.wait()
+            except BaseException:
+                _kill_and_reap(p)      # same hole as run_judge's
+                raise
             finally:
                 killer.cancel()
                 _CHILDREN.discard(p)
@@ -1928,13 +1980,16 @@ REBUT_INSTRUCTIONS = (
 # New feature, not a bug fix: ROOT_CAUSE_OK
 # Filesystem writes below are read back live after a real run: # BOUNDARY_OK
 def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, live=False,
-                  effort=None, images=None):
+                  effort=None, images=None, progress=None):
     """Round 2: each judge answers the OTHERS' findings. Round 1 is never overwritten.
 
     Judges see each other ANONYMIZED. Naming the models invites deference to whichever
     one is famous or expensive, which is the opposite of what a panel is for -- the point
     is to weigh the argument, not the byline. The legend is printed for the READER, who
     does need to know who said what.
+
+    `progress`, if given, is filled as rebuttals land ({"letters", "rebuts"}), so an
+    interrupt can keep what finished.
     """
     answered = [j for j in judges if results[j]["status"] == "ok"]
     if len(answered) < 2:
@@ -1945,6 +2000,9 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
         return (["", "_Rebuttal round skipped: it needs at least two answers to argue about._"],
                 {}, {})
     letters = assign_letters(judges, results, seed=pathlib.Path(rundir).name)
+    landed = {}
+    if progress is not None:
+        progress.update(letters=letters, rebuts=landed)
     # Best-effort leak DETECTOR, not a guard: if a review names its own model or vendor, the
     # anonymisation is already defeated for that judge no matter how the letters are drawn.
     # It is a name list, so it will miss cases -- which is why it WARNS instead of gating.
@@ -2003,11 +2061,20 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
                 sum(1 for k in answered if provider_of(k) == provider_of(me)),
                 None, effort, images, None, None)   # None: see spill_material's gate
         emit(rundir, me, prompts[me], r, live, tag=".rebuttal")
+        landed[me] = r
         return r
 
     log(f"llm-panel: rebuttal round — {len(answered)} judges answering each other\n")
-    with cf.ThreadPoolExecutor(max_workers=len(answered)) as ex:
+    # Not a `with` block, for the reason round one is not one: its __exit__ waited out every
+    # running judge, so a Ctrl-C here blocked for the full --timeout before anything ran.
+    ex = cf.ThreadPoolExecutor(max_workers=len(answered))
+    try:
         rebuts = {r["name"]: r for r in [f.result() for f in [ex.submit(one, j) for j in answered]]}
+    except BaseException:
+        kill_children()
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
 
     out = ["\n---\n", "## Rebuttal round", "",
            "Round 1 above is untouched. Here each judge answers the others' findings, having "
@@ -2056,35 +2123,63 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
     return out, rebuts, letters
 
 
-def read_capped(cmd, cap):
+def read_capped(cmd, cap, timeout=120, err_cap=65_536):
     """(stdout, truncated) of `cmd`, reading no more than `cap` bytes.
 
     `git diff` was captured whole and THEN measured against DIFF_MAX_CHARS, so the size
     ceiling protected the judges and nothing else: a multi-megabyte diff was fully
     materialised in this process before the refusal. Stop at the cap and kill the writer.
+
+    Both pipes are drained TOGETHER, under one wall-clock deadline. stdout used to be read
+    to EOF before stderr was touched, so a child that wrote more than a pipe buffer (64 KiB)
+    to stderr first blocked on that write while we blocked on stdout: a deadlock, with no
+    timeout to end it. stderr is kept up to `err_cap` and the rest drained and dropped.
+    Found by the 2026-12-04 self-audit.
     """
+    import selectors
+    label = ' '.join(cmd[cmd.index('-C') + 2:] if '-C' in cmd else cmd[1:])
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         start_new_session=True)
-    chunks, size, truncated = [], 0, False
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    chunks, size, truncated, timed_out, err = [], 0, False, False, b""
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
     try:
-        while True:
-            chunk = p.stdout.read(65_536)
-            if not chunk:
+        sel.register(p.stdout, selectors.EVENT_READ, "out")
+        sel.register(p.stderr, selectors.EVENT_READ, "err")
+        while sel.get_map() and not truncated:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
                 break
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > cap:
-                truncated = True
-                _kill_group(p)
-                break
-        p.stdout.close()
-        err = p.stderr.read()
-        p.wait()
+            for key, _ in sel.select(left):
+                data = os.read(key.fd, 65_536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                elif key.data == "out":
+                    chunks.append(data)
+                    size += len(data)
+                    if size > cap:
+                        truncated = True
+                        break
+                elif len(err) < err_cap:
+                    err += data[:err_cap - len(err)]
+        if not (truncated or timed_out):
+            try:
+                p.wait(timeout=max(0.05, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
     finally:
+        # Every way out -- the cap, the deadline, an exception, Ctrl-C -- leaves no writer
+        # behind and no zombie.
+        sel.close()
+        if p.poll() is None:
+            _kill_and_reap(p)
+        p.stdout.close()
         p.stderr.close()
+    if timed_out:
+        die(f"{label} did not finish within {timeout}s", 7)
     if p.returncode != 0 and not truncated:
-        die(f"{' '.join(cmd[cmd.index('-C') + 2:] if '-C' in cmd else cmd[1:])} failed: "
-            f"{err.decode('utf-8', 'replace').strip()[:300]}", 7)
+        die(f"{label} failed: {err.decode('utf-8', 'replace').strip()[:300]}", 7)
     return b"".join(chunks).decode("utf-8", "replace"), truncated
 
 
@@ -2309,30 +2404,84 @@ def cost_note(meta):
     return ", ".join(bits)
 
 
-def _write_interrupted(rundir, judges, results, a, stamp, repo):
-    """A Ctrl-C panel still leaves a readable run: what landed, and who never answered."""
+def _write_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
+                       rebuts=None, letters=None):
+    """A Ctrl-C panel still leaves a readable run: what landed, and who never answered.
+
+    `phase` is where the interrupt landed. Past round one every round-one answer is kept,
+    plus each rebuttal that finished (`rebuts`, lettered by `letters`)."""
     for j in judges:
         if j not in results:
             results[j] = result(j, "harness",
                                 "interrupted (Ctrl-C) before this judge answered", 0.0)
-    lines = [f"# Panel — {now()}", "",
-             "**INTERRUPTED** — round one was cut short. Judges marked `harness` below "
-             "never answered; the panel is not a panel.", "",
+    rebuts, letters = rebuts or {}, letters or {}
+    head = ("**INTERRUPTED** — round one was cut short. Judges marked `harness` below "
+            "never answered; the panel is not a panel." if phase == "round 1" else
+            f"**INTERRUPTED** during the {phase}. Round one is complete below"
+            + (f"; {len(rebuts)} rebuttal(s) had landed and are kept"
+               if a.rebut else "") + "; nothing later ran.")
+    lines = [f"# Panel — {now()}", "", head, "",
              f"Judges: {', '.join(judges)}", ""]
     lines += summary_table(judges, results) + ["", "## Question", "", a.prompt, ""]
     for j in judges:
         r = results[j]
         if r["status"] == "ok":
             lines += [f"\n---\n\n## {j}  (`{ROSTER[j][1]}`) — {r['secs']}s", "", r["text"], ""]
+    if rebuts:
+        lines += ["\n---\n", "## Rebuttal round (interrupted)", ""]
+        for j, r in rebuts.items():
+            lines += [f"\n### {j} (Reviewer {letters.get(j, '?')}) responds — "
+                      f"{r['status']}, {r['secs']}s", "", r["text"] or "", ""]
     (rundir / "panel.md").write_text("\n".join(lines))
     (rundir / "run.json").write_text(json.dumps({
         "stamp": stamp, "when": now(), "repo": repo, "thread": a.thread,
         "effort": a.effort, "rebut": bool(a.rebut), "synthesize": a.synthesize,
         "images": [str(pathlib.Path(i).resolve()) for i in (a.image or [])],
-        "letters": {}, "prompt": a.prompt, "interrupted": True,
+        "letters": {L: j for j, L in letters.items()}, "prompt": a.prompt,
+        "interrupted": True, "interrupted_phase": phase,
         "judges": [_judge_record(j, results[j], rundir) for j in judges],
-        "phases": {"rebuttal": None, "synthesis": None},
+        "phases": {"rebuttal": ({j: _phase_record(r) for j, r in rebuts.items()}
+                                if rebuts else None),
+                   "synthesis": None},
     }, indent=1))
+
+
+def _exit_now(code):
+    """Run the atexit cleanups, then exit WITHOUT joining worker threads.
+
+    A judge thread blocked in an HTTP read (ollama, the vision transport) cannot be killed
+    the way a child process group can, and the interpreter joins every executor thread
+    before it exits: one ollama judge that never answered held a Ctrl-C'd run open for 27 s
+    of a 30 s --timeout AFTER the report was written (900 s by default). Once the report
+    is on disk nothing those threads could still do is wanted. Found by the 2026-12-04
+    self-audit."""
+    atexit._run_exitfuncs()            # material cleanup, kill_children, ephemeral state
+    for _f in (sys.stdout, sys.stderr):
+        try:
+            _f.flush()
+        except (OSError, ValueError):  # a closed or broken pipe: nothing left to tell
+            pass
+    os._exit(code)
+
+
+def _exit_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
+                      rebuts=None, letters=None):
+    """THE interrupt path, for every phase: kill the judges, write what landed, exit 130.
+
+    Only round one had one. A Ctrl-C in the rebuttal round sat in the `with` executor's
+    __exit__ for the full --timeout and wrote nothing; in synthesis it wrote nothing and
+    left the synthesizer running. Found by the 2026-12-04 self-audit."""
+    for _s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_s, signal.SIG_IGN)        # a second Ctrl-C must not cut the write
+    kill_children()
+    _write_interrupted(rundir, judges, results, a, stamp, repo, phase, rebuts, letters)
+    kept = sum(1 for r in results.values() if r["status"] == "ok")
+    sys.stderr.write(f"\nllm-panel: interrupted"
+                     + (f" during the {phase}" if phase != "round 1" else "")
+                     + f" -- {kept} of {len(judges)} answers"
+                     + (f" and {len(rebuts)} rebuttal(s)" if rebuts else "")
+                     + f" kept in {rundir}\n")
+    _exit_now(130)
 
 
 def summary_table(judges, results):
@@ -3361,9 +3510,13 @@ def main():
     for _j in judges:
         _rec = _known.get(_j)
         if _rec:
-            sys.stderr.write(f"llm-panel: NOTE {_j} hit a usage limit at {_rec.get('at')}"
+            # The provider's own words, not a claim about them: an entry is only a
+            # record that the provider said something limit-shaped (see result()).
+            _said = " ".join(str(_rec.get("message") or "").split())
+            sys.stderr.write(f"llm-panel: NOTE {_j} reported a limit at {_rec.get('at')}"
                              + (f" (provider said it resets {_rec['reset_hint']})"
                                 if _rec.get("reset_hint") else "")
+                             + (f": {_said[:160]!r}" if _said else "")
                              + " — trying anyway\n")
     results = {}
     # Not a `with` block: its __exit__ waits for every running judge, so a Ctrl-C during
@@ -3409,10 +3562,7 @@ def main():
                     emit(rundir, j, a.prompt, r, a.live)
                 except Exception:              # noqa: BLE001 -- keeping what landed
                     pass
-        _write_interrupted(rundir, judges, results, a, stamp, repo)
-        sys.stderr.write(f"\nllm-panel: interrupted -- {sum(1 for r in results.values() if r['status'] == 'ok')} "
-                         f"of {len(judges)} answers kept in {rundir}\n")
-        sys.exit(130)
+        _exit_interrupted(rundir, judges, results, a, stamp, repo)
     ex.shutdown(wait=True)
 
     hdr = f"# Panel — {now()}"
@@ -3467,9 +3617,14 @@ def main():
         # judge shifted every later letter and a renderer attributed each `B<n>` to the
         # WRONG judge -- silently, with both maps internally consistent. Raised by codex
         # and opus. Two constructions of one fact is the defect; returning it is the fix.
-        rlines, rebut_results, rebut_letters = run_rebuttals(
-            judges, results, a.prompt, repo, a.timeout,
-            a.agent, rundir, sys.stderr.write, a.live, a.effort, a.image)
+        _landed = {}
+        try:
+            rlines, rebut_results, rebut_letters = run_rebuttals(
+                judges, results, a.prompt, repo, a.timeout,
+                a.agent, rundir, sys.stderr.write, a.live, a.effort, a.image, _landed)
+        except KeyboardInterrupt:
+            _exit_interrupted(rundir, judges, results, a, stamp, repo, "rebuttal round",
+                              dict(_landed.get("rebuts") or {}), _landed.get("letters"))
         lines += rlines
 
     synth_result = None
@@ -3489,8 +3644,12 @@ def main():
             # cannot receive images" for a judge that never needed to see one.
             # NOT shared: `sp` names every judge and quotes its review in full. If it is
             # too large for a CLI synthesizer the run says so; it does not leak.
-            s = ask(a.synthesize, sp, repo, a.timeout, a.agent, None, a.keep_alive,
-                    1, None, a.effort, None, None, None, False)
+            try:
+                s = ask(a.synthesize, sp, repo, a.timeout, a.agent, None, a.keep_alive,
+                        1, None, a.effort, None, None, None, False)
+            except KeyboardInterrupt:
+                _exit_interrupted(rundir, judges, results, a, stamp, repo, "synthesis",
+                                  rebut_results, rebut_letters)
             synth_result = s          # its spend counts too; it was never accumulated
             lines += [f"\n---\n\n## Synthesis (by `{a.synthesize}`)", "",
                       s["text"] if s["status"] == "ok"
@@ -3659,8 +3818,20 @@ def main():
                 sys.stderr.write(f"!!   {exe:<9} {INSTALL_HINT.get(exe, 'not on PATH')}\n")
             sys.stderr.write("!! Or run `llm-panel --help-config` to point the roster at "
                              "judges you already have.\n")
-        sys.stderr.write("!! Exit 4. The report above is real but INCOMPLETE.\n")
-        sys.exit(4)
+        if answered:
+            sys.stderr.write("!! Exit 4. The report above is real but INCOMPLETE.\n")
+            sys.exit(4)
+    # NO ANSWER AT ALL is its own outcome. Only `harness` failed the run, so a panel where
+    # every judge was unavailable, refused or stopped partway exited 0 -- documented as
+    # "every judge answered" -- and the GitHub Action posted it as a review. It wins over
+    # 4: when nothing answered, the missing families are the whole panel. Found by the
+    # 2026-12-04 self-audit.
+    if not answered:
+        sys.stderr.write(
+            f"\n!! NO ANSWERS: none of the {len(judges)} judges produced a review ("
+            + ", ".join(f"{j}: {results[j]['status']}" for j in judges) + ").\n"
+            "!! The report above says why for each. Exit 5.\n")
+        sys.exit(5)
 
 
 if __name__ == "__main__":

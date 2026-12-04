@@ -35,7 +35,8 @@ except SystemExit:
 
 # CONTROLS MUST NOT WRITE TO REAL ACCOUNTING STATE.
 #
-# `result()` records any judge that reports itself unavailable, which is the point -- but
+# `result()` records any judge whose provider reports a usage or rate limit (every
+# `unavailable` until 2026-12-04, see control 30.7), which is the point -- but
 # the controls construct results for judges named "nobody", "ctl-openrouter", "or-kimi" and
 # so on, and those landed in the USER's ~/.cache/llm-panel/limits.json alongside the real
 # codex and nemotron entries. A test suite that mutates the state it is testing produces
@@ -1410,8 +1411,10 @@ with section("quota.7 EVERY transport is accounted for, not just codex"):
         check("quota.7 an opencode-style 429 is recorded", "ctl-openrouter" in _d, True)
         check("quota.7 its reset hint is parsed", (_d.get("ctl-openrouter") or {}).get("reset_hint"),
               "60 seconds")
-        check("quota.7 an unavailable WITHOUT a reason is still recorded",
-              "ctl-overloaded" in _d, True)
+        # Inverted 2026-12-04 (control 30.7): an overload says nothing about this judge's
+        # quota, and recording it made the next run print a false "hit a usage limit".
+        check("quota.7 an overload with no limit or reset in it is NOT recorded",
+              "ctl-overloaded" in _d, False)
         # NEGATIVE CONTROL: without it this passes if result() recorded everything.
         check("quota.7 a HEALTHY judge is not recorded as limited", "ctl-healthy" in _d, False)
     finally:
@@ -2219,6 +2222,269 @@ with section("27.1 a panel no judge can run is refused with the setup in one sen
     check("27.1 positive: one runnable judge is enough, the other is warned about (exit 4: degraded)",
           _p.returncode == 4 and "will report a transport failure" in _p.stderr
           and "PONG" in _p.stdout, True)
+
+
+# --- 30. lifecycle, interrupts and exit codes (2026-12-04 self-audit) ---
+# Every control below was run against 1625a42 first and failed for the reason it states.
+import atexit as _ax30, json as _json30, shutil as _sh30, signal as _sig30  # noqa: E402
+_d30 = pathlib.Path(_tf26.mkdtemp(prefix="ctl30-"))
+_ax30.register(_sh30.rmtree, _d30, True)
+_bin30 = _d30 / "bin"; _bin30.mkdir()
+# One stub for codex and claude: the model name (`-m X` / `--model X`) picks the behavior.
+# A hanging call records its pid first, and `exec`s so that pid IS the sleeping process.
+_STUB30 = """#!/bin/sh
+case " $* " in
+  *" lim "*) echo '{"type":"turn.failed","error":{"message":"You have hit your usage limit. Try again at 3:15 PM."}}'; exit 1 ;;
+  *" s503 "*) echo '{"type":"turn.failed","error":{"message":"unexpected status 503 Service Unavailable: upstream connect error"}}'; exit 1 ;;
+  *" rst "*) echo '{"type":"turn.failed","error":{"message":"connection reset by peer"}}'; exit 1 ;;
+esac
+case "$*" in
+  *"independent reviews of the same material"*)
+    if [ -n "$CTL30_HANG_SYNTH" ]; then echo $$ >> "$CTL30_PIDS"; exec sleep 120; fi ;;
+  *"Your own review was"*)
+    case " $* " in *" slow "*) echo $$ >> "$CTL30_PIDS"; exec sleep 120 ;; esac ;;
+esac
+if [ "$(basename "$0")" = claude ]; then
+  echo '{"type":"result","result":"a stub review"}'
+else
+  echo '{"type":"item.completed","item":{"type":"agent_message","text":"a stub review"}}'
+fi
+"""
+for _b in ("codex", "claude"):
+    (_bin30 / _b).write_text(_STUB30); (_bin30 / _b).chmod(0o755)
+_ROSTER30 = _d30 / "roster.json"
+_ROSTER30.write_text(_json30.dumps({"judges": {
+    "cx1": {"transport": "codex", "model": "fast"}, "cx2": {"transport": "codex", "model": "fast"},
+    "cxslow": {"transport": "codex", "model": "slow"}, "cxlim": {"transport": "codex", "model": "lim"},
+    "cx503": {"transport": "codex", "model": "s503"}, "cxrst": {"transport": "codex", "model": "rst"},
+    "cl1": {"transport": "claude", "model": "fast"},
+    "olhang": {"transport": "ollama", "model": "hang"}}, "default": ["cx1"]}))
+
+
+class _Hang30(_hs26.BaseHTTPRequestHandler):
+    """An ollama that accepts the request and never answers."""
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"models":[]}')
+
+    def do_POST(self):
+        _time26.sleep(60)
+
+    def log_message(self, *a):
+        pass
+
+
+class _Srv30(_hs26.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+_srv30 = _Srv30(("127.0.0.1", 0), _Hang30)
+_th26.Thread(target=_srv30.serve_forever, daemon=True).start()
+
+
+def _env30(cache, **extra):
+    return {"HOME": str(_d30), "XDG_CONFIG_HOME": str(_d30 / "cfg"), "XDG_CACHE_HOME": str(cache),
+            "PATH": f"{_bin30}:/usr/bin:/bin", "LLM_PANEL_CONFIG": str(_ROSTER30),
+            "LLM_PANEL_CREDENTIALS": "/nonexistent", "CTL30_PIDS": str(cache / "pids"),
+            "OLLAMA_HOST": f"127.0.0.1:{_srv30.server_address[1]}", **extra}
+
+
+def _run30(args, cache, **extra):
+    cache.mkdir(parents=True, exist_ok=True)
+    return _sp26.run([sys.executable, str(SRC), *args, "--cwd", str(_repo26())],
+                     capture_output=True, text=True, timeout=120, env=_env30(cache, **extra))
+
+
+def _alive30(pid, settle=2.0):
+    end = _time26.time() + settle
+    while True:
+        try:
+            _os26.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        if _time26.time() >= end:
+            return True
+        _time26.sleep(0.05)
+
+
+def _interrupt30(args, sig, cache, after=None, limit=15, **extra):
+    """Start a panel, wait for a stub to hang (or `after` seconds), signal it, time the exit.
+    (rc, seconds from signal to exit, stderr, stub pids still alive, the run dir or None)."""
+    cache.mkdir(parents=True, exist_ok=True)
+    pids = cache / "pids"; pids.write_text("")
+    p = _sp26.Popen([sys.executable, str(SRC), *args, "--cwd", str(_repo26())],
+                    env=_env30(cache, **extra), stdout=_sp26.PIPE, stderr=_sp26.PIPE, text=True,
+                    preexec_fn=lambda: _sig30.signal(_sig30.SIGINT, _sig30.SIG_DFL))
+    if after is None:
+        for _ in range(400):
+            if pids.read_text().strip():
+                break
+            _time26.sleep(0.05)
+        _time26.sleep(0.5)
+    else:
+        _time26.sleep(after)
+    t0 = _time26.monotonic()
+    p.send_signal(sig)
+    try:
+        _out, err = p.communicate(timeout=limit)
+    except _sp26.TimeoutExpired:
+        p.kill(); _out, err = p.communicate()
+    secs = _time26.monotonic() - t0
+    alive = [int(x) for x in pids.read_text().split() if _alive30(int(x))]
+    for pid in alive:
+        _os26.kill(pid, _sig30.SIGKILL)
+    runs = sorted(cache.glob("llm-panel/runs/*/*"))
+    return p.returncode, secs, err, alive, (runs[-1] if runs else None)
+
+
+def _runjson30(rd):
+    try:
+        return _json30.loads((rd / "run.json").read_text()) if rd else {}
+    except (OSError, ValueError):
+        return {}
+
+
+with section("30.1 an interrupted synthesis kills its judge and keeps the run (C1)"):
+    # `finally: _CHILDREN.discard(p)` ran on KeyboardInterrupt, so the atexit kill_children
+    # no longer saw the synthesizer: SIGINT/SIGTERM exited in 0.26 s with the stub still
+    # running and no panel.md/run.json. codex (run_judge) and claude (the streaming path)
+    # had the same `finally`, so both are driven, one per signal.
+    for _syn, _sig in (("cx2", _sig30.SIGINT), ("cl1", _sig30.SIGTERM)):
+        _rc, _secs, _err, _alive, _rd = _interrupt30(
+            ["--judges", "cx1,cx2", "--synthesize", _syn, "q"], _sig, _d30 / f"c1-{_syn}",
+            CTL30_HANG_SYNTH="1")
+        check(f"30.1 {_syn}/{_sig.name}: exit 130", _rc, 130)
+        check(f"30.1 {_syn}/{_sig.name}: the synthesizer is dead", _alive, [])
+        check(f"30.1 {_syn}/{_sig.name}: panel.md and run.json written",
+              bool(_rd) and (_rd / "panel.md").is_file() and (_rd / "run.json").is_file(), True)
+        check(f"30.1 {_syn}/{_sig.name}: run.json names the phase",
+              _runjson30(_rd).get("interrupted_phase"), "synthesis")
+    # POSITIVE: the same stubs, uninterrupted, synthesize and exit 0.
+    _p = _run30(["--judges", "cx1,cx2", "--synthesize", "cl1", "q"], _d30 / "c1-ok")
+    check("30.1 positive: an uninterrupted synthesis completes (exit 0, Synthesis section)",
+          _p.returncode == 0 and "## Synthesis" in _p.stdout, True)
+
+with section("30.2 an interrupted rebuttal round exits at once and keeps what landed (C2)"):
+    # Only round one had an interrupt handler. The rebuttal round's `with` executor waited
+    # out the judge --timeout (24 s measured; 900 s by default) and wrote no report.
+    _rc, _secs, _err, _alive, _rd = _interrupt30(
+        ["--judges", "cx1,cxslow", "--rebut", "--timeout", "40", "q"], _sig30.SIGINT,
+        _d30 / "c2")
+    check("30.2 exit 130", _rc, 130)
+    check(f"30.2 exits within 5 s of the signal (took {_secs:.1f}s)", _secs < 5, True)
+    check("30.2 the hanging rebuttal judge is dead", _alive, [])
+    _pm = (_rd / "panel.md").read_text() if _rd and (_rd / "panel.md").is_file() else ""
+    check("30.2 panel.md keeps round one AND the rebuttal that landed",
+          "INTERRUPTED** during the rebuttal round" in _pm and "## cx1" in _pm
+          and "### cx1 (Reviewer" in _pm, True)
+    _rj = _runjson30(_rd)
+    check("30.2 run.json: phase, the landed rebuttal, and its letter",
+          (_rj.get("interrupted_phase"), sorted((_rj.get("phases") or {}).get("rebuttal") or {}),
+           "cx1" in (_rj.get("letters") or {}).values()), ("rebuttal round", ["cx1"], True))
+
+with section("30.3 a Ctrl-C does not wait on a silent HTTP judge (C3)"):
+    # An ollama judge blocked in an HTTP read is a thread, not a process group, and the
+    # interpreter joined it at exit: the report was written at once, and the process exited
+    # 27 s later (--timeout 30). Bounded exit after the report: under 5 s here.
+    _rc, _secs, _err, _alive, _rd = _interrupt30(
+        ["--judges", "olhang", "--timeout", "30", "q"], _sig30.SIGINT, _d30 / "c3", after=2.0)
+    check("30.3 exit 130", _rc, 130)
+    check(f"30.3 exits within 5 s of the signal (took {_secs:.1f}s)", _secs < 5, True)
+    check("30.3 and the report was still written",
+          bool(_rd) and "INTERRUPTED" in (_rd / "panel.md").read_text(), True)
+
+with section("30.4 read_capped drains stderr and stdout together, under a deadline (C4)"):
+    # stdout was read to EOF before stderr was touched: a child writing >64 KiB to stderr
+    # first blocked on the write while we blocked on stdout. A deadlock, with no timeout.
+    _box = []
+    _t = _th26.Thread(target=lambda: _box.append(lp.read_capped(
+        [sys.executable, "-c", "import sys; sys.stderr.write('x' * 1_000_000); "
+         "sys.stderr.flush(); print('ok')"], 400_000)), daemon=True)
+    _t.start(); _t.join(10)
+    check("30.4 a 1 MB stderr writer returns instead of deadlocking", _box, [("ok\n", False)])
+    _t0 = _time26.monotonic()
+    try:
+        lp.read_capped(["sh", "-c", "sleep 30"], 1000, timeout=1)
+        _code = None
+    except SystemExit as e:
+        _code = e.code
+    except TypeError:
+        _code = "no timeout parameter"
+    check("30.4 a writer that never finishes is cut at the deadline (exit 7)",
+          (_code, _time26.monotonic() - _t0 < 5), (7, True))
+    try:
+        lp.read_capped(["sh", "-c", "echo boom >&2; exit 3"], 1000); _code = None
+    except SystemExit as e:
+        _code = e.code
+    check("30.4 positive: a failing writer still dies 7", _code, 7)
+    check("30.4 positive: the cap still truncates", lp.read_capped(
+        ["sh", "-c", "yes | head -c 10000000"], 1000)[1], True)
+
+with section("30.5 a panel with no answer at all is exit 5, not 0 (D1)"):
+    # Only `harness` failed a run, so a panel where every judge was unavailable exited 0 --
+    # documented as "every judge answered" -- and the Action posted it as a review.
+    _p = _run30(["--judges", "cxlim", "q"], _d30 / "d1a")
+    check("30.5 every judge unavailable: exit 5, said so",
+          (_p.returncode, "NO ANSWERS" in _p.stderr), (5, True))
+    _p = _run30(["--judges", "cxrst", "q"], _d30 / "d1b")
+    check("30.5 every judge harness: 5 wins over 4", _p.returncode, 5)
+    _p = _run30(["--judges", "cx1,cxlim", "q"], _d30 / "d1c")
+    check("30.5 positive: one answer plus one unavailable is still 0", _p.returncode, 0)
+    _p = _run30(["--judges", "cx1,cxrst", "q"], _d30 / "d1d")
+    check("30.5 positive: one answer plus one harness is still 4", _p.returncode, 4)
+    _h = _run30(["--help"], _d30 / "d1h").stdout
+    check("30.5 --help documents 5 and no longer says 0 means every judge answered",
+          ("\n  5   no judge produced an answer" in _h, "0   every judge answered" in _h),
+          (True, False))
+    # The Action's own case block, run by bash: 5 fails the job, 0 and 4 still post.
+    _case = re.search(r'case "\$rc" in\n.*?\n\s*esac',
+                      (SRC.parent / "action.yml").read_text(), re.S).group(0)
+    # Before the fix 5 fell into `*)` and failed with no word of why; the job log must say it.
+    _acts = {rc: _sp26.run(["bash", "-c", f"OUT=/dev/null; rc={rc}; {_case}"],
+                           capture_output=True, text=True) for rc in (0, 4, 5, 9)}
+    check("30.5 action.yml: 0/4 post, 5 and 9 fail",
+          {rc: r.returncode for rc, r in _acts.items()}, {0: 0, 4: 0, 5: 5, 9: 9})
+    check("30.5 action.yml: exit 5 fails with a message naming it",
+          "::error" in _acts[5].stdout and "no judge produced an answer" in _acts[5].stdout, True)
+
+with section("30.6 a provider 503 through codex is unavailable, as through opencode (D3)"):
+    # The codex non-zero branch labelled "unexpected status 503 Service Unavailable"
+    # `harness` -- our bug -- while the same 503 via opencode is `unavailable`.
+    _p = _run30(["--judges", "cx1,cx503,cxrst", "q"], _d30 / "d3")
+    _st = {j["name"]: j["status"] for j in _runjson30(
+        sorted((_d30 / "d3").glob("llm-panel/runs/*/*"))[-1]).get("judges", [])}
+    check("30.6 codex 503 -> unavailable", _st.get("cx503"), "unavailable")
+    check("30.6 negative: an unknown codex error stays harness", _st.get("cxrst"), "harness")
+    check("30.6 positive: the answering judge is ok", _st.get("cx1"), "ok")
+
+with section("30.7 only a LIMIT is recorded as one, and the NOTE quotes it (D2)"):
+    # result() recorded EVERY `unavailable`, so "this judge cannot receive images" and a
+    # finish-reason-length cutoff made the next run print "NOTE <judge> hit a usage limit".
+    _f = pathlib.Path(lp.STATE) / lp.LIMIT_STATE
+    _before = _f.read_text() if _f.is_file() else None
+    try:
+        lp.result("ctl30-img", "unavailable", "this judge cannot receive images: the codex "
+                  "transport does not forward them as vision content", 0.0)
+        lp.result("ctl30-len", "unavailable", "the provider stopped with reason 'length' "
+                  "before emitting any text.", 0.0, {"finish": "length"})
+        lp.result("ctl30-429", "unavailable", "APIError 429 (rate limited): slow down", 0.0)
+        lp.result("ctl30-quota", "unavailable", "You have hit your usage limit.", 0.0)
+        _d = _json30.loads(_f.read_text()) if _f.is_file() else {}
+        check("30.7 a capability gap is not recorded", "ctl30-img" in _d, False)
+        check("30.7 a length cutoff is not recorded", "ctl30-len" in _d, False)
+        check("30.7 positive: a 429 and a usage limit are", ("ctl30-429" in _d, "ctl30-quota" in _d),
+              (True, True))
+    finally:
+        if _before is not None:
+            _f.write_text(_before)
+        elif _f.is_file():
+            _f.unlink()
+    # End to end: a limit on one run, and what the NEXT run prints about it.
+    _run30(["--judges", "cxlim", "q"], _d30 / "d2")
+    _p = _run30(["--judges", "cxlim", "q"], _d30 / "d2")
+    _note = [l for l in _p.stderr.splitlines() if "NOTE cxlim" in l]
+    check("30.7 the NOTE quotes the stored provider message, not a claim of its own",
+          bool(_note) and "Try again at 3:15 PM" in _note[0] and "hit a usage limit" not in _note[0],
+          True)
 
 
 print(f"\nFAILED ({len(FAILED)} of {COUNT} failing)" if FAILED else f"\nall {COUNT} controls green")

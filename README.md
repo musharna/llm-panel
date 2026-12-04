@@ -253,18 +253,19 @@ read the checked-out tree, not just the diff: on this repository's own 8-file
 read 282k–1.13M input tokens each and the panel billed **$0.9733** in total, kimi-k3 the
 largest share ($0.55); the slowest judge took 266 s. That is one run, measured
 2026-09-06. The job fails on
-exit 9 — the PR's tree carries `.opencode/` or claude hooks the judges would run — and
-posts the panel on 0 or 4. This repository runs it on its own pull requests
+exit 9 — the PR's tree carries `.opencode/` or claude hooks the judges would run — and on
+exit 5, when no judge answered, and posts the panel on 0 or 4. This repository runs it on its own pull requests
 (`.github/workflows/panel.yml`, installing from source).
 
 Judges reading through `codex`/`opencode`/`claude` can **read your repo**. `ollama` judges
 answer from the prompt alone with no tool loop, so they cannot verify a claim against code.
 Treat their findings accordingly.
 
-Exit codes are deliberate and `llm-panel --help` lists them: 0 every judge answered ·
+Exit codes are deliberate and `llm-panel --help` lists them: 0 at least one judge answered
+and none failed on our side (refusals and unavailable judges are named in the report) ·
 1 usage, config, or a failure of this program · 2 `--file` could not be read · 3 `--check`
 found a judge that could not answer at all · 4 degraded panel (a judge never ran — our
-failure, reported as such) · 7/8 `--diff` could not produce a diff / had nothing to review ·
+failure, reported as such) · 5 no judge produced an answer (wins over 4) · 7/8 `--diff` could not produce a diff / had nothing to review ·
 9 the opencode agent or the reviewed tree is not verified safe · 10 `--thread` is locked by
 another run · 11/12 `--repeat` out of range / a repeat suffix typed by hand · 13 illegal
 judge name · 14 none of the selected judges has its CLI installed, with the roster path in
