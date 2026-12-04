@@ -174,10 +174,24 @@ with section('2. write boundary fails toward unsafe'):
           _verdict({"agent": {"other": {"tools": {}}}}), None)
     check("THE SHIPPED opencode.jsonc still certifies panelist read-only", _shipped(), False)
     # repo-local override: opencode loads a project config from the tree under review
+    # The global config is pinned to the SHIPPED opencode.jsonc. This used to read the
+    # machine's real ~/.config/opencode: green on the author's box (panelist installed there),
+    # None on CI (none installed) once section 33 made only a global copy define the agent.
     _r = pathlib.Path(_tf.mkdtemp())
     _cfg({"agent": {"panelist": {"tools": {"write": True}}}}, _r)
-    check("a repo-local config re-enabling write is seen",
-          lp.agent_can_write("panelist", _r), True)
+    _r0 = pathlib.Path(_tf.mkdtemp())
+    _empty = pathlib.Path(_tf.mkdtemp())
+    try:
+        lp.CONFIG_DIR = FIXTURES.parent
+        check("a repo-local config re-enabling write is seen",
+              lp.agent_can_write("panelist", _r), True)
+        check("  positive: the same global with a clean tree is read-only",
+              lp.agent_can_write("panelist", _r0), False)
+        lp.CONFIG_DIR = _empty
+        check("  a tree's copy alone does not define the agent (no global): unknown",
+              lp.agent_can_write("panelist", _r), None)
+    finally:
+        lp.CONFIG_DIR = _real
     # the pre-fix predicate MUST clear the custom-tool config, or this proves nothing
     _pre = lambda t: any((t or {}).get(x, True) for x in ("write", "edit", "patch", "bash"))
     check("  (pre-fix predicate cleared the custom-tool config)",
