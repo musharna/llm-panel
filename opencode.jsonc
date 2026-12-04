@@ -1,11 +1,11 @@
 // The opencode agent every llm-panel opencode judge runs as.
 //
-// Merge the `agent.panelist` block into ~/.config/opencode/opencode.jsonc, or leave this
-// file at the root of a repository you review with llm-panel: opencode reads project-local
-// config too, and llm-panel's read-only check consults both. Without it, llm-panel refuses
-// to start an opencode judge (exit 9) -- opencode's default `build` agent will happily edit
-// the tree it is reviewing, and a panel runs several judges concurrently in your live
-// working tree.
+// Merge the `agent.panelist` block into ~/.config/opencode/opencode.jsonc. A copy at the
+// root of a reviewed repository is NOT loaded: llm-panel runs opencode judges with
+// OPENCODE_DISABLE_PROJECT_CONFIG, so the tree's AGENTS.md and opencode config stay out of
+// the judge. Without the block, llm-panel refuses to start an opencode judge (exit 9) --
+// opencode's default `build` agent will happily edit the tree it is reviewing, and a panel
+// runs several judges concurrently in your live working tree.
 {
   "$schema": "https://opencode.ai/config.json",
   "agent": {
@@ -37,7 +37,25 @@
       // 2026-12-04, three judges asked to read one file outside the repo each stopped with no
       // answer (finish `tool-calls`). With deny, the read fails, the judge carries on, and it
       // answers from the tree.
-      "permission": { "edit": "deny", "bash": "deny", "webfetch": "deny", "external_directory": "deny" },
+      // `read` keeps files NAMED like secrets (.env, *.pem, id_rsa*, ...; llm-panel's
+      // SECRET_NAME_PATTERNS) out of the judge. The last matching key wins and `*` crosses
+      // `/`, so "*" comes first and `*/name` covers any depth. llm-panel refuses (exit 9) an
+      // installed panelist that leaves one of these names readable. `grep` is not covered:
+      // its rules match the search pattern, not the file.
+      "permission": {
+        "edit": "deny", "bash": "deny", "webfetch": "deny", "external_directory": "deny",
+        "read": {
+          "*": "allow", ".env": "deny", "*/.env": "deny",
+          ".env.*": "deny", "*/.env.*": "deny", "*.pem": "deny",
+          "*.key": "deny", "id_rsa*": "deny", "*/id_rsa*": "deny",
+          "id_ed25519*": "deny", "*/id_ed25519*": "deny", "*.p12": "deny",
+          "*.pfx": "deny", ".npmrc": "deny", "*/.npmrc": "deny",
+          ".pypirc": "deny", "*/.pypirc": "deny", ".netrc": "deny",
+          "*/.netrc": "deny", "credentials": "deny", "*/credentials": "deny",
+          "credentials.*": "deny", "*/credentials.*": "deny", "secrets.*": "deny",
+          "*/secrets.*": "deny", "*.kdbx": "deny"
+        }
+      },
       // The prompt must match the tool grant above. It used to say "you have no tools and
       // do not need any" WHILE read/grep/glob/list were enabled, so judges declined to check
       // claims against the code they could actually read.

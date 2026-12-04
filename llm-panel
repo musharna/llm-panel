@@ -397,6 +397,18 @@ ENV_OWN = {"codex": {"CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "DBUS_SESS
 # $LLM_PANEL_PASS_ENV.
 OPENCODE_OVERRIDES = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR",
                       "OPENCODE_PERMISSION")
+# Set on every opencode judge, after everything else, so nothing the user passes undoes them.
+# opencode 1.18.31 puts the reviewed tree's AGENTS.md (else CLAUDE.md, else CONTEXT.md) into
+# the SYSTEM prompt as "Instructions from: ...", plus ~/.claude/CLAUDE.md -- the user's own
+# private instructions, sent to whichever provider the judge uses. Measured: a judge quoted
+# both and obeyed an AGENTS.md saying "begin with PINEAPPLE". Its instruction loader skips
+# the tree's files only under OPENCODE_DISABLE_PROJECT_CONFIG, and ~/.claude/CLAUDE.md
+# (and CLAUDE.md as a fallback name) only under OPENCODE_DISABLE_CLAUDE_CODE; with both, no
+# "Instructions from" block. The first also stops opencode loading the tree's opencode.json[c]
+# and .opencode/ at all, so the panelist agent must come from the user's global config
+# (agent_can_write). A subdirectory's AGENTS.md is still attached to a `read` of a file
+# beneath it -- that path has no switch (README, known limitations).
+OPENCODE_JUDGE_ENV = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
 # opencode's own copy of models.dev: each provider's `env` list names its credential variable.
 OPENCODE_MODELS = (pathlib.Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
                    / "opencode" / "models.json")
@@ -565,6 +577,39 @@ def _jsonc_loads(raw):
     return json.loads(raw)
 
 
+# Files whose NAME says "secret". This is a name heuristic and nothing more: a key in
+# `notes.txt` is not caught. ONE definition, used four ways: `--diff` withholds untracked
+# files and tracked diffs with these names (collect_diff), and each judge's read tools are
+# denied them -- codex by deny-read globs in its permission profile, claude by `Read(...)`
+# deny rules passed with --settings, opencode by the `read` map in PANELIST_AGENT. Before
+# 2026-12-04 only the untracked half of --diff used it, and every judge could open a `.env`
+# in the tree it was reviewing. Those three transports match case-SENSITIVELY on Linux
+# (measured: codex read `.ENV` under a `**/.env` deny); looks_secret does not.
+SECRET_NAME_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
+                        "*.p12", "*.pfx", ".npmrc", ".pypirc", ".netrc", "credentials",
+                        "credentials.*", "secrets.*", "*.kdbx")
+
+
+def looks_secret(path):
+    name = pathlib.PurePath(path).name.lower()
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_NAME_PATTERNS)
+
+
+def opencode_read_rules():
+    """The `read` permission map that denies SECRET_NAME_PATTERNS to an opencode judge.
+
+    opencode matches a read against the path relative to the project, `*` crossing `/`,
+    and the LAST matching rule wins (opencode.ai/docs/permissions; measured on 1.18.31:
+    `.env` and `sub/.env` denied, `inside.txt` read). So "*" comes first, and a name that
+    does not already start with `*` gets a second `*/name` rule for any depth."""
+    rules = {"*": "allow"}
+    for pat in SECRET_NAME_PATTERNS:
+        rules[pat] = "deny"
+        if not pat.startswith("*"):
+            rules["*/" + pat] = "deny"
+    return rules
+
+
 # The read-only `panelist` exactly as this project ships it in opencode.jsonc (a control
 # keeps the two identical). A reviewed tree may carry THIS block and nothing else: it is
 # what llm-panel itself ships, and reviewing llm-panel's own repository must not exit 9.
@@ -576,7 +621,7 @@ PANELIST_AGENT = {
               "webfetch": False, "task": False, "websearch": False, "skill": False,
               "read": True, "grep": True, "glob": True, "list": True},
     "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny",
-                   "external_directory": "deny"},
+                   "external_directory": "deny", "read": opencode_read_rules()},
     "prompt": "You are one judge on an independent panel. Answer the question directly and "
               "concisely. You have READ-ONLY tools (read, grep, glob, list) over the current "
               "directory: use them to verify a claim against the actual code whenever that "
@@ -869,8 +914,23 @@ def codex_install_root(exe=None):
 
 
 def codex_sandbox_args(root):
-    """The `-c` overrides that put a codex judge in the llm-panel permission profile."""
-    fs = {":minimal": "read", ":workspace_roots": {".": "read"}}
+    """The `-c` overrides that put a codex judge in the llm-panel permission profile.
+
+    Secret-named files in the tree are denied by glob (SECRET_NAME_PATTERNS): `deny` wins
+    over the workspace's `read` (developers.openai.com/codex/permissions, "Deny reads with
+    exact paths or globs"). Measured with `codex sandbox` on 0.174.0: `.env`, `sub/.env` and
+    a `.env` seven directories down "Permission denied", `inside.txt` read. An unbounded
+    `**` needed no `glob_scan_max_depth` (a depth of 3 let the deep one through), and the
+    scan of a 918,000-file tree took 0.5 s.
+
+    `project_doc_max_bytes=0`: codex otherwise puts the tree's AGENTS.md into its
+    instructions, a channel above file content for a hostile repo (measured: an AGENTS.md
+    saying "begin with PINEAPPLE" was obeyed; with 0, it was not). `skills.include_
+    instructions=false` drops the skills catalog, where a repo skill's description would
+    sit (codex_repo_skill_args disables the skills themselves)."""
+    fs = {":minimal": "read",
+          ":workspace_roots": {".": "read",
+                               **{f"**/{p}": "deny" for p in SECRET_NAME_PATTERNS}}}
     if root:
         fs[str(root)] = "read"
     # JSON string escapes are valid TOML basic-string escapes, so json.dumps quotes a path.
@@ -881,7 +941,50 @@ def codex_sandbox_args(root):
         for k, v in fs.items()) + "}"
     return ["-c", f'default_permissions="{CODEX_PROFILE}"', "-c", 'approval_policy="never"',
             "-c", f"permissions.{CODEX_PROFILE}.filesystem={inline}",
-            "-c", 'shell_environment_policy.inherit="core"']
+            "-c", 'shell_environment_policy.inherit="core"',
+            "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"]
+
+
+def codex_repo_skill_args(repo):
+    """`-c skills.config=[...]` disabling every skill the reviewed tree can give codex.
+
+    A `$name` in the prompt makes codex attach that skill's SKILL.md to the turn, and the
+    prompt carries --diff and --file text from the tree under review. Measured on 0.174.0:
+    `.agents/skills/x/SKILL.md` and `.codex/skills/y/SKILL.md` in the reviewed directory were
+    both discovered (`.claude/skills`, `.github/skills`, `skills/` and a subdirectory's
+    `.agents/skills` were not), and `$x` in the prompt attached x's body even with
+    `skills.include_instructions=false` and `features.skip_host_skill_discovery`. Disabling a
+    skill by path stopped it. Every directory codex searches upward from the tree is walked
+    (opencode_config_dirs: up to the git toplevel, or to / when that cannot be told), under
+    both names, symlinks followed. A discovery root codex adds later is not covered."""
+    paths = []
+    seen = set()
+    for d in opencode_config_dirs(repo):
+        for sub in (".agents", ".codex"):
+            top = d / sub / "skills"
+            if not top.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(top, followlinks=True):
+                real = os.path.realpath(dirpath)
+                if real in seen:              # a symlink loop, or a tree reached twice
+                    dirnames[:] = []
+                    continue
+                seen.add(real)
+                if "SKILL.md" in filenames:
+                    f = os.path.join(dirpath, "SKILL.md")
+                    for p in (os.path.abspath(f), os.path.realpath(f)):
+                        if p not in paths:
+                            paths.append(p)
+    if not paths:
+        return []
+    return ["-c", "skills.config=[" + ", ".join(
+        f"{{path={json.dumps(p)}, enabled=false}}" for p in paths) + "]"]
+
+
+def claude_judge_settings():
+    """The --settings JSON for a claude judge: its Read tool (and Grep and Glob, which
+    claude checks against Read rules) may not open a secret-named file in the tree."""
+    return json.dumps({"permissions": {"deny": [f"Read({p})" for p in SECRET_NAME_PATTERNS]}})
 
 
 def codex_config_conflict(repo, env=None):
@@ -1687,7 +1790,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                 return result(name, "harness", conflict, time.time() - t0)
             base = ["--json", "--skip-git-repo-check",
                     "-c", f"model_reasoning_effort={effort or 'high'}",
-                    *codex_sandbox_args(codex_install_root())]
+                    *codex_sandbox_args(codex_install_root()), *codex_repo_skill_args(repo)]
             # `exec resume` inherits the RECORDED cwd, so resuming an id we cannot vouch for
             # silently hands the judge whatever tree that session was created in. We therefore
             # store a marker beside the id and refuse to resume unless WE created it, in the
@@ -1873,6 +1976,15 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             #       Grep, Glob and in-repo symlinks to the canary alike. Auth is unchanged
             #       (subscription; `--bare` would change it, so it is not used).
             #   --strict-mcp-config  with no --mcp-config: zero MCP servers (init: `[]`).
+            #   --settings  `Read(<name>)` deny rules for SECRET_NAME_PATTERNS; --restricted
+            #       still applies --settings. A bare name matches at any depth (gitignore
+            #       rules, code.claude.com/docs/en/permissions). Measured on 2.1.336: Read of
+            #       `.env` and `sub/.env` "denied by your permission settings", and Grep and
+            #       Glob over the tree no longer return a `deploy.key` they returned without.
+            #   --safe-mode  documented to load no CLAUDE.md, skills, plugins, hooks or
+            #       custom agents. --restricted alone already loaded no CLAUDE.md here
+            #       (a CLAUDE.md saying "begin with PINEAPPLE" was obeyed without
+            #       --restricted, not with it), but its help does not promise that.
             env = scrubbed_env("claude")
             # stream-json + --include-partial-messages is what makes a Claude judge
             # watchable, and it costs nothing to use: the run STILL ends with the same
@@ -1908,6 +2020,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                    "--include-partial-messages",
                    "--model", model,
                    "--tools", "Read,Grep,Glob", "--restricted", "--strict-mcp-config",
+                   "--safe-mode", "--settings", claude_judge_settings(),
                    *imgdir]
             if effort:                       # same five levels as codex, verified
                 cmd += ["--effort", effort]
@@ -2128,6 +2241,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
         # would be invisible to every judge -- and carry their absence too (sync_host_auth).
         sync_host_auth(statedir)
         env["XDG_DATA_HOME"] = str(statedir)
+        env.update(OPENCODE_JUDGE_ENV)
         # --format json: parse events structurally. The old parser stripped ANSI and
         # dropped lines starting with ">"/"@", then flagged failure on the SUBSTRING
         # "Error:" -- so a reviewer whose first sentence quoted an error message was
@@ -2666,19 +2780,6 @@ def repo_claude_hazards(repo):
     return out
 
 
-# Untracked files whose NAME says "secret". `--diff` embeds untracked files verbatim, so an
-# un-ignored `.env` went to every remote judge. This is a name heuristic and nothing more:
-# a key in `notes.txt` still goes, and a tracked secret's diff is never filtered.
-SECRET_NAME_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
-                        "*.p12", "*.pfx", ".npmrc", ".pypirc", ".netrc", "credentials",
-                        "credentials.*", "secrets.*", "*.kdbx")
-
-
-def looks_secret(path):
-    name = pathlib.PurePath(path).name.lower()
-    return any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_NAME_PATTERNS)
-
-
 def collect_diff(repo, include_secrets=False):
     def git(*a):
         r = subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True)
@@ -2705,7 +2806,24 @@ def collect_diff(repo, include_secrets=False):
     base = "HEAD" if has_head else git("hash-object", "-t", "tree", os.devnull).strip()
     if not base:
         die("--diff could not name the empty tree (`git hash-object -t tree` printed nothing)", 7)
-    diff, too_big = read_capped(["git", "-C", repo, "diff", base], DIFF_MAX_CHARS)
+    # TRACKED files named like secrets: their hunks are withheld too, by pathspec, so git
+    # never prints them. Only untracked files were filtered, so a committed `secrets.json`
+    # or a deleted `.env` went to every judge as +/- lines. Both sides of a rename are
+    # checked (a `.env` renamed to `notes.txt` is excluded as `.env`, and `notes.txt` is then
+    # sent as an added file, as an untracked `notes.txt` would be). `top`: name-status paths
+    # are relative to the toplevel even when `repo` is a subdirectory.
+    secret_tracked = []
+    if not include_secrets:
+        toks = git("diff", "--name-status", "-z", base).split("\0")
+        i = 0
+        while i < len(toks) and toks[i]:
+            n = 2 if toks[i][:1] in ("R", "C") else 1
+            secret_tracked += [p for p in toks[i + 1:i + 1 + n]
+                               if looks_secret(p) and p not in secret_tracked]
+            i += 1 + n
+    spec = (["--", ":/"] + [f":(top,exclude,literal){p}" for p in secret_tracked]
+            if secret_tracked else [])
+    diff, too_big = read_capped(["git", "-C", repo, "diff", base, *spec], DIFF_MAX_CHARS)
     if too_big:
         # CLI transports spill an oversized prompt to a file; the HTTP ones (ollama, the
         # vision judges) would send the whole thing. A multi-megabyte lockfile diff is not
@@ -2715,9 +2833,19 @@ def collect_diff(repo, include_secrets=False):
             f"material yourself and pass --file", 7)
     untracked = git("ls-files", "--others", "--exclude-standard")
     if not diff.strip() and not untracked.strip():
+        if secret_tracked:
+            die(f"--diff found changes only to tracked files named like secrets "
+                f"({', '.join(secret_tracked)}), and withholds those; nothing to review. "
+                f"--diff-include-secrets sends them", 8)
         die("--diff found no uncommitted changes; nothing to review", 8)
     out = ["Here are the uncommitted changes in this repository. Review them.", "",
            "```diff", diff.rstrip(), "```"]
+    if secret_tracked:
+        out += ["", "Tracked files also changed, whose names look like secret files -- their "
+                    "diff is WITHHELD: " + ", ".join(secret_tracked)]
+        sys.stderr.write(f"llm-panel: --diff withheld the diff of {len(secret_tracked)} "
+                         f"tracked file(s) named like secrets ({', '.join(secret_tracked)}); "
+                         f"--diff-include-secrets sends them\n")
     files = [f for f in untracked.splitlines() if f.strip()]
     # Our own spill directory is untracked too, and a repository that does not ignore it
     # listed it here -- so panel B's --diff sent panel A's whole prompt, attached diff and
@@ -3310,9 +3438,15 @@ def agent_can_write(agent, repo=None):
     directory of opencode_config_dirs (all measured on 1.18.31). This used to stop at the
     first file per root and at `repo` itself, so a sibling opencode.json, or a parent
     directory's config when reviewing a subdirectory, went unread.
+
+    Only the GLOBAL config can DEFINE the agent now: judges run with
+    OPENCODE_DISABLE_PROJECT_CONFIG, so opencode never loads the tree's copy, and an agent
+    defined only there is undefined to opencode -- which then runs `build` (2026-08-20).
+    A tree's copy can still make the verdict "writable"; it cannot make it "defined".
     """
-    verdicts = []
-    paths = [CONFIG_DIR / fn for fn in ("config.json", "opencode.json", "opencode.jsonc")]
+    verdicts, defined = [], False
+    globals_ = [CONFIG_DIR / fn for fn in ("config.json", "opencode.json", "opencode.jsonc")]
+    paths = list(globals_)
     for root in (opencode_config_dirs(repo) if repo else []):
         paths += [root / "opencode.jsonc", root / "opencode.json"]
     for path in paths:
@@ -3325,9 +3459,58 @@ def agent_can_write(agent, repo=None):
         v = _agent_writable_from(cfg, agent)
         if v is not None:
             verdicts.append(v)
-    if not verdicts:
+            defined = defined or path in globals_
+    if not defined:
         return None
     return any(verdicts)
+
+
+def _opencode_rule_action(rule, path):
+    """What an opencode permission rule does to `path`: its action, or None for no match.
+    A bare action applies to everything; in a map `*` matches any run of characters,
+    `/` included, `?` one, and the LAST matching key wins (opencode.ai/docs/permissions)."""
+    if isinstance(rule, str):
+        return rule.lower()
+    if not isinstance(rule, dict):
+        return None
+    hit = None
+    for pat, act in rule.items():
+        rx = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in str(pat))
+        if re.fullmatch(rx, path, flags=re.S):
+            hit = str(act).lower()
+    return hit
+
+
+def opencode_secret_read_gaps(agent):
+    """Secret-name patterns the user's global opencode config does NOT deny `agent` to read.
+
+    The `read` map in PANELIST_AGENT only protects a judge if the user's installed copy
+    carries it, and a panelist merged before 2026-12-04 does not -- the write gate clears it
+    (read is a read-only tool), so the judge would open `.env` while every check passed.
+    Each pattern is tried as a file at the root and two directories down, against every
+    global file that defines the agent; a file whose rules leave any of them readable is a
+    gap. `tools.read: false` (no read tool at all) is no gap."""
+    samples = {p: (p.replace("*", "x"), "a/b/" + p.replace("*", "x"))
+               for p in SECRET_NAME_PATTERNS}
+    gaps = set()
+    for path in [CONFIG_DIR / fn for fn in ("config.json", "opencode.json", "opencode.jsonc")]:
+        if not path.is_file():
+            continue
+        try:
+            spec = (_jsonc_loads(path.read_text()).get("agent") or {}).get(agent)
+        except (OSError, ValueError, AttributeError):
+            return sorted(SECRET_NAME_PATTERNS)       # unreadable is not a clearance
+        if not isinstance(spec, dict):
+            continue
+        tools = spec.get("tools")
+        if isinstance(tools, dict) and tools.get("read") is False:
+            continue
+        perm = spec.get("permission")
+        rule = perm.get("read", perm.get("*")) if isinstance(perm, dict) else perm
+        for pat, paths in samples.items():
+            if any(_opencode_rule_action(rule, s) != "deny" for s in paths):
+                gaps.add(pat)
+    return sorted(gaps)
 
 
 def provider_of(judge):
@@ -3564,7 +3747,8 @@ def enforce_trust(judges, synth, repo, agent, unsafe_agent):
         # installed. The tree's own hazards below are checked regardless.
         writable = agent_can_write(agent, repo) if shutil.which(BINARY["opencode"]) else False
         if writable is not False and not unsafe_agent:
-            why = ("it is not defined in your opencode config" if writable is None
+            why = (f"it is not defined in your opencode config ({CONFIG_DIR}; a copy inside "
+                   f"the reviewed tree is not loaded)" if writable is None
                    else "its config enables at least one tool that is not read-only "
                         f"(read-only means only: {', '.join(sorted(READ_ONLY_TOOLS))})")
             die(f"agent '{agent}' is not verified read-only ({why}), so a judge could "
@@ -3573,6 +3757,14 @@ def enforce_trust(judges, synth, repo, agent, unsafe_agent):
                 f"ships with llm-panel as opencode.jsonc "
                 f"(https://github.com/musharna/llm-panel/blob/main/opencode.jsonc): merge its "
                 f"agent.panelist block into ~/.config/opencode/opencode.jsonc.", 9)
+        gaps = opencode_secret_read_gaps(agent) if shutil.which(BINARY["opencode"]) else []
+        if gaps and not unsafe_agent:
+            die(f"agent '{agent}' in your opencode config ({CONFIG_DIR}) lets a judge read "
+                f"files named {', '.join(gaps)} -- a `.env` or key in the reviewed tree would "
+                f"go to the judge's provider. Merge the `permission.read` map of the "
+                f"`panelist` block in llm-panel's opencode.jsonc "
+                f"(https://github.com/musharna/llm-panel/blob/main/opencode.jsonc) into your "
+                f"agent, or pass --unsafe-agent if you really mean it.", 9)
         # The agent may be read-only and the REPOSITORY still gets to run code: opencode
         # loads plugins, tools and agent definitions from the tree it is pointed at.
         hazards = repo_opencode_hazards(repo)
@@ -3605,10 +3797,15 @@ def main():
     ap.add_argument("-f", "--file", help="read the prompt from this file (`-` for stdin)")
     ap.add_argument("--diff", action="store_true",
                     help="append the working tree's uncommitted diff and untracked files "
-                         "(untracked files NAMED like secrets -- .env, *.pem, id_rsa ... -- are "
-                         "listed, their contents withheld)")
+                         "(files NAMED like secrets -- .env, *.pem, id_rsa ... -- are listed, "
+                         "their contents and diffs withheld)")
+    # Prompt material only. The judges' read tools are denied those names on every run
+    # (SECRET_NAME_PATTERNS), with or without this flag: for opencode the deny lives in the
+    # user's installed agent, which cannot change per run, and a user who wants a secret
+    # file reviewed gets it into the prompt with this flag.
     ap.add_argument("--diff-include-secrets", action="store_true",
-                    help="with --diff, send the contents of secret-named untracked files too")
+                    help="with --diff, send the contents and diffs of secret-named files too "
+                         "(judges' read tools still cannot open them)")
     # default=None, not the roster string: the code needs to distinguish "user said
     # nothing" from "user chose these". Sniffing sys.argv for "--judges" missed the
     # equals form (--judges=codex), so --check silently re-expanded the roster AFTER
