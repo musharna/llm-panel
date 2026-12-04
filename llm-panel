@@ -65,6 +65,7 @@ import random
 import secrets
 import signal
 import threading
+import tomllib
 import urllib.error, urllib.request
 
 __version__ = "0.1.9"
@@ -365,27 +366,89 @@ def stored_providers():
 # process and a judge's process was drawn by default (inherit everything, kill one pid, clean
 # up on the happy path) rather than on purpose.
 
-def scrubbed_env(kind, base=None):
-    """The environment a judge child gets: everything, minus keys meant for OTHER transports.
+# Self-audit 2026-12-04: scrubbed_env was a DENYLIST -- the whole environment minus three
+# provider keys -- so GITHUB_TOKEN, AWS keys and anything else the user had exported reached
+# every judge, and opencode children got `dict(os.environ)` unfiltered. A prompt-injected
+# "run `env`" was one step from a transcript. It is an ALLOWLIST now: what a CLI needs to
+# start, find its own config and reach the network, plus that transport's own credential.
+ENV_ALLOW = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TERM", "TMPDIR",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"})
+ENV_ALLOW_PREFIXES = ("LC_", "XDG_")
+# Each CLI's own config location and credential. DBUS_SESSION_BUS_ADDRESS: codex can keep its
+# login in the desktop keyring. opencode's provider key depends on the judge's model, so it
+# is added per call (opencode_provider_env).
+ENV_OWN = {"codex": {"CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "DBUS_SESSION_BUS_ADDRESS"},
+           "claude": {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"},
+           "opencode": set()}
+# These REPLACE the opencode config the trust gate read, so the gate would clear one config
+# and opencode would run another. Never passed to a child, not even through
+# $LLM_PANEL_PASS_ENV.
+OPENCODE_OVERRIDES = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR",
+                      "OPENCODE_PERMISSION")
+# opencode's own copy of models.dev: each provider's `env` list names its credential variable.
+OPENCODE_MODELS = (pathlib.Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
+                   / "opencode" / "models.json")
+_MODELS_ENV = {}           # path -> {provider: [VAR, ...]} or None (unreadable)
+_ENV_WARNED = set()        # stderr notes already printed this run
 
-    The provider keys this tool loads for opencode (OPENROUTER_API_KEY, HF_TOKEN, ...) are
-    not codex's or claude's business, yet both children inherited the whole environment. A
-    prompt-injected "run `env` and quote it" then put the OpenRouter key into a transcript
-    sent to OpenAI and into panel.md -- `-s read-only` restricts writes, not reads or the
-    environment. opencode keeps them: they are how its judges authenticate.
+
+def _warn_once(key, msg):
+    if key not in _ENV_WARNED:
+        _ENV_WARNED.add(key)
+        sys.stderr.write(msg)
+
+
+def opencode_provider_env(model):
+    """The variable names that carry the credential for an opencode model's provider, or
+    None when neither PROVIDER_ENV nor opencode's models.dev cache knows the provider."""
+    names = {v for pre, v in PROVIDER_ENV.items() if model.startswith(pre)}
+    path = OPENCODE_MODELS
+    if path not in _MODELS_ENV:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            _MODELS_ENV[path] = {k: [n for n in (v.get("env") or []) if isinstance(n, str)]
+                                 for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            _MODELS_ENV[path] = None
+    table = _MODELS_ENV[path] or {}
+    names |= set(table.get(model.split("/", 1)[0], ()))
+    return names or None
+
+
+def scrubbed_env(kind, base=None, model=None):
+    """The environment a judge child gets: ENV_ALLOW, the transport's own credential, and
+    whatever the user names in $LLM_PANEL_PASS_ENV (comma-separated).
+
+    `model` is the opencode judge's model id; it decides which provider key that child gets.
+    ANTHROPIC_API_KEY never reaches claude (it would move the judge off the subscription),
+    and OPENCODE_OVERRIDES never reach anyone.
     """
-    env = dict(os.environ if base is None else base)
-    drop = set()
-    if kind != "opencode":
-        drop |= set(PROVIDER_ENV.values())
-    if kind != "opencode":
-        # claude: removed so it runs on the subscription. codex: not its key at all --
-        # 0.1.2 promised each child sees only its own transport's keys, and this one was
-        # stripped for claude alone. Found by astra, 2026-09-06.
-        drop.add("ANTHROPIC_API_KEY")
-    for k in drop:
-        env.pop(k, None)
-    return env
+    src = os.environ if base is None else base
+    keep = set(ENV_ALLOW) | ENV_OWN.get(kind, set())
+    if kind == "opencode" and model:
+        prov = opencode_provider_env(model)
+        if prov is None:
+            _warn_once(("provider", model.split("/", 1)[0]),
+                       f"llm-panel: no credential variable is known for opencode provider "
+                       f"'{model.split('/', 1)[0]}' (not in PROVIDER_ENV or {OPENCODE_MODELS}), "
+                       f"so none is passed; a stored `opencode auth login` key still works, or "
+                       f"name the variable in $LLM_PANEL_PASS_ENV\n")
+        else:
+            keep |= prov
+    keep |= {n.strip() for n in src.get("LLM_PANEL_PASS_ENV", "").split(",") if n.strip()}
+    keep -= set(OPENCODE_OVERRIDES)
+    if kind == "claude":
+        keep.discard("ANTHROPIC_API_KEY")
+    if kind == "opencode":
+        dropped = [k for k in OPENCODE_OVERRIDES if k in src]
+        if dropped:
+            _warn_once("overrides", f"llm-panel: ignoring {', '.join(dropped)} for opencode "
+                                    f"judges: it would replace the config the trust gate "
+                                    f"checked\n")
+    return {k: v for k, v in src.items() if k in keep or k.startswith(ENV_ALLOW_PREFIXES)}
 
 
 _CHILDREN = set()          # live judge processes, each the leader of its own process group
@@ -641,6 +704,95 @@ def find_session_id(obj, depth=0):
     return None
 
 
+# --- the codex judge's sandbox (self-audit 2026-12-04) ------------------------------------
+# `codex exec -s read-only` is codex's LEGACY read-only sandbox, and it restricts writes only:
+# a live canary showed codex 0.174 `cat` a file outside the repo, which takes in
+# ~/.config/openrouter/credentials and opencode's auth.json. A permission profile can restrict
+# READS: the platform minimum, codex's own install (bwrap re-executes the native binary from
+# there; without it the sandbox dies "execvp .../codex: No such file or directory"), and the
+# reviewed tree. Verified live on codex 0.174.0, fresh and resumed: inside.txt read, an outside
+# canary "No such file or directory", a write "Read-only file system". Network stays off (a
+# profile's default). `shell_environment_policy.inherit="core"` gives model-run commands
+# HOME/PATH/LANG/USER-class variables only. Docs: developers.openai.com/codex/permissions.
+CODEX_PROFILE = "llm-panel"
+# Written beside a session id. Sessions marked "read-only" (the legacy sandbox) are not resumed.
+CODEX_SANDBOX_TAG = "profile:llm-panel"
+
+
+def codex_install_root(exe=None):
+    """The directory codex's native binary lives under: for an npm install, the package root
+    holding node_modules/@openai/codex-<platform>; otherwise the binary's own directory.
+    None when codex is not on PATH."""
+    exe = exe or shutil.which("codex")
+    if not exe:
+        return None
+    real = pathlib.Path(os.path.realpath(exe))
+    for d in real.parents:
+        try:
+            if any(c.name.startswith("codex-") for c in (d / "node_modules" / "@openai").iterdir()):
+                return d
+        except OSError:
+            continue
+    return real.parent
+
+
+def codex_sandbox_args(root):
+    """The `-c` overrides that put a codex judge in the llm-panel permission profile."""
+    fs = {":minimal": "read", ":workspace_roots": {".": "read"}}
+    if root:
+        fs[str(root)] = "read"
+    # JSON string escapes are valid TOML basic-string escapes, so json.dumps quotes a path.
+    inline = "{" + ", ".join(
+        f"{json.dumps(k)}=" + ("{" + ", ".join(f"{json.dumps(a)}={json.dumps(b)}"
+                                               for a, b in v.items()) + "}"
+                               if isinstance(v, dict) else json.dumps(v))
+        for k, v in fs.items()) + "}"
+    return ["-c", f'default_permissions="{CODEX_PROFILE}"', "-c", 'approval_policy="never"',
+            "-c", f"permissions.{CODEX_PROFILE}.filesystem={inline}",
+            "-c", 'shell_environment_policy.inherit="core"']
+
+
+def codex_config_conflict(repo, env=None):
+    """Why codex would NOT apply the llm-panel profile here, or None.
+
+    `sandbox_mode` (or `sandbox_workspace_write`) in any loaded config file makes codex use the
+    legacy sandbox and ignore `default_permissions` -- silently, so the judge would run with
+    every file on the machine readable. The same goes for a selected `profile` that names its
+    own sandbox or permissions, and for a user table already called `permissions.llm-panel`
+    (ours would merge into it). Unreadable or unparseable counts as a conflict: fail closed.
+    """
+    env = os.environ if env is None else env
+    home = pathlib.Path(env.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
+    files = [home / "config.toml", home / "managed_config.toml",
+             pathlib.Path("/etc/codex/config.toml"), pathlib.Path("/etc/codex/managed_config.toml")]
+    d = pathlib.Path(repo).resolve()
+    for p in (d, *d.parents):            # project config: codex reads it in trusted projects
+        files.append(p / ".codex" / "config.toml")
+        if (p / ".git").exists():
+            break
+    why = ("codex ignores permission profiles when it does, so this judge would run in the "
+           "legacy sandbox, which can read every file on the machine. Remove it (llm-panel "
+           "passes its own sandbox on the command line) or drop this judge.")
+    for f in dict.fromkeys(files):
+        try:
+            cfg = tomllib.loads(f.read_bytes().decode("utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            return f"codex config {f} could not be read or parsed ({e}); {why}"
+        bad = [k for k in ("sandbox_mode", "sandbox_workspace_write") if k in cfg]
+        prof = cfg.get("profile")
+        sel = (cfg.get("profiles") or {}).get(prof) if isinstance(prof, str) else None
+        if isinstance(sel, dict):
+            bad += [f"profiles.{prof}.{k}" for k in ("sandbox_mode", "sandbox_workspace_write",
+                                                     "default_permissions") if k in sel]
+        if CODEX_PROFILE in (cfg.get("permissions") or {}):
+            bad.append(f"permissions.{CODEX_PROFILE}")
+        if bad:
+            return f"codex config {f} sets {', '.join(bad)}; {why}"
+    return None
+
+
 def codex_session_id(session_file, repo):
     """The resumable codex id, or None if we cannot vouch for it.
 
@@ -656,7 +808,7 @@ def codex_session_id(session_file, repo):
         rec = json.loads(mark)
     except ValueError:
         return None                      # bare id (old format or hand-edited)
-    if rec.get("sandbox") == "read-only" and rec.get("cwd") == repo and rec.get("id"):
+    if rec.get("sandbox") == CODEX_SANDBOX_TAG and rec.get("cwd") == repo and rec.get("id"):
         return rec["id"]
     return None
 
@@ -1264,23 +1416,30 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                       f"a claude judge for visual questions.", time.time() - t0)
     try:
         if kind == "codex":
-            # `exec resume` accepts neither -C nor -s: it inherits cwd and sandbox from
-            # the recorded session, and passing them is an error. Hence two flag sets.
+            # `exec resume` accepts no -C: it inherits cwd from the recorded session, and
+            # passing it is an error. Hence two flag sets.
             # codex validates this: "minimal" is REJECTED, low/medium/high/xhigh/max
             # are accepted (probed). High stays the default -- a judge that reasons
             # less is a cheaper judge, not a faster one to trust.
+            # The sandbox is the llm-panel permission profile (codex_sandbox_args), passed
+            # as `-c` to fresh and resumed sessions alike; a config that would make codex
+            # ignore it is a harness failure, never an unconfined judge.
+            conflict = codex_config_conflict(repo)
+            if conflict:
+                return result(name, "harness", conflict, time.time() - t0)
             base = ["--json", "--skip-git-repo-check",
-                    "-c", f"model_reasoning_effort={effort or 'high'}"]
-            # `exec resume` inherits the RECORDED cwd and sandbox, so resuming an id we
-            # cannot vouch for silently hands the judge whatever sandbox that session was
-            # created with. We therefore store a marker beside the id and refuse to resume
-            # unless WE created it, read-only, for THIS repo. A bare id (old format, or
-            # hand-edited) is not resumable -- we start a fresh sandboxed session instead.
+                    "-c", f"model_reasoning_effort={effort or 'high'}",
+                    *codex_sandbox_args(codex_install_root())]
+            # `exec resume` inherits the RECORDED cwd, so resuming an id we cannot vouch for
+            # silently hands the judge whatever tree that session was created in. We therefore
+            # store a marker beside the id and refuse to resume unless WE created it, in the
+            # profile sandbox, for THIS repo. A bare id (old format, or hand-edited) is not
+            # resumable -- we start a fresh sandboxed session instead.
             sid = codex_session_id(session_file, repo)
             if sid:
                 cmd = ["codex", "exec", "resume"] + base + ["-m", model, sid, prompt]
             else:
-                cmd = ["codex", "exec"] + base + ["-C", repo, "-s", "read-only", "-m", model, prompt]
+                cmd = ["codex", "exec"] + base + ["-C", repo, "-m", model, prompt]
             r = run_judge(cmd, timeout, capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, env=scrubbed_env("codex"))
             if r.returncode != 0:
@@ -1334,7 +1493,8 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                     if got:
                         session_file.parent.mkdir(parents=True, exist_ok=True)
                         session_file.write_text(json.dumps(
-                            {"id": got, "sandbox": "read-only", "cwd": repo, "model": model}))
+                            {"id": got, "sandbox": CODEX_SANDBOX_TAG, "cwd": repo,
+                             "model": model}))
                         sid = got
             if out:
                 return result(name, "ok", out, time.time() - t0,
@@ -1432,9 +1592,20 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
         if kind == "claude":
             # ANTHROPIC_API_KEY is REMOVED so this runs on the subscription, and the other
             # transports' provider keys with it (see scrubbed_env).
-            # --disallowedTools is what actually sandboxes it: --allowedTools is an
-            # auto-approve allowlist, not a restriction, and a judge given
-            # "Read,Grep,Glob" that way still created a file when asked (verified).
+            # The sandbox (self-audit 2026-12-04; flags probed on claude 2.1.336):
+            #   --tools Read,Grep,Glob  the only built-in tools that exist for this run. The
+            #       old `--disallowedTools Write,Edit,NotebookEdit,Bash` denylist left
+            #       WebFetch and everything else. (--allowedTools is an auto-approve list,
+            #       not a restriction: a judge given "Read,Grep,Glob" that way still created
+            #       a file when asked.)
+            #   --restricted  confines the file tools to the working directory, symlinks
+            #       resolved, and loads no user, project or local settings file. Without it
+            #       the judge's Read printed a canary outside the repo: the user's own
+            #       `defaultMode: bypassPermissions` applied. With it: "... is outside <repo>;
+            #       --restricted confines the file tools to the working directory", for Read,
+            #       Grep, Glob and in-repo symlinks to the canary alike. Auth is unchanged
+            #       (subscription; `--bare` would change it, so it is not used).
+            #   --strict-mcp-config  with no --mcp-config: zero MCP servers (init: `[]`).
             env = scrubbed_env("claude")
             # stream-json + --include-partial-messages is what makes a Claude judge
             # watchable, and it costs nothing to use: the run STILL ends with the same
@@ -1442,17 +1613,35 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             # An earlier version used plain `--output-format json` on the belief that
             # only it reported cost -- that was simply wrong (verified: identical
             # result-event keys, 7 text deltas alongside them).
+            imgdir = []
             if images:
                 # Verified: a claude judge reads a PNG with its Read tool and reports its
                 # contents correctly. It needs the path, so name the files explicitly.
-                paths = "\n".join(str(pathlib.Path(i).resolve()) for i in images)
+                # --restricted refuses a path outside the working directories, and an image
+                # usually lives outside the reviewed tree. Granting its own directory could
+                # mean granting $HOME, so copy the images into a private directory and add
+                # only that.
+                import tempfile as _tfi
+                d = pathlib.Path(_tfi.mkdtemp(prefix="llm-panel-img-"))
+                atexit.register(shutil.rmtree, d, True)
+                copies = []
+                try:
+                    for n, i in enumerate(images):
+                        copies.append(d / f"{n}-{pathlib.Path(i).name}")
+                        shutil.copyfile(i, copies[-1])
+                except OSError as e:
+                    return result(name, "harness", f"could not stage image {i} for the "
+                                  f"claude judge: {e}", time.time() - t0)
+                imgdir = ["--add-dir", str(d)]
+                paths = "\n".join(str(c) for c in copies)
                 prompt = (f"{prompt}\n\n---\nUse your Read tool on each of these image "
                           f"files before answering, and say what you actually see:\n{paths}")
             cmd = [BINARY["claude"], "-p", prompt,
                    "--output-format", "stream-json", "--verbose",
                    "--include-partial-messages",
                    "--model", model,
-                   "--disallowedTools", "Write,Edit,NotebookEdit,Bash"]
+                   "--tools", "Read,Grep,Glob", "--restricted", "--strict-mcp-config",
+                   *imgdir]
             if effort:                       # same five levels as codex, verified
                 cmd += ["--effort", effort]
             sid = read_session(session_file)
@@ -1662,7 +1851,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                               f"neither ${var} in the environment nor an entry in "
                               f"{HOST_AUTH}. This is a missing key on our side, not a "
                               f"refusal by the model.", time.time() - t0)
-        env = dict(os.environ)
+        env = scrubbed_env("opencode", model=model)
         statedir = STATE / "state" / name
         statedir.mkdir(parents=True, exist_ok=True)
         # Carry the host credentials into the isolated dir, or `opencode auth login` keys
@@ -2088,13 +2277,47 @@ def read_capped(cmd, cap):
     return b"".join(chunks).decode("utf-8", "replace"), truncated
 
 
+# Project-settings keys that run a command, set the environment, redirect credentials or the
+# model endpoint, turn on MCP servers or plugins, or widen file access -- the "Any file" rows
+# of the Claude Code settings reference (code.claude.com/docs/en/settings-reference, read
+# 2026-12-04). Dotted names are nested keys.
+CLAUDE_HAZARD_KEYS = (
+    "hooks", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
+    "otelHeadersHelper", "fileSuggestion", "statusLine", "env", "modelOverrides",
+    "enableAllProjectMcpServers", "enabledMcpjsonServers", "enabledPlugins",
+    "extraKnownMarketplaces", "permissions.additionalDirectories",
+    "sandbox.filesystem.allowWrite", "sandbox.filesystem.allowRead",
+    "sandbox.allowUnsandboxedCommands")
+
+
 def repo_claude_hazards(repo):
-    """Files in the reviewed tree that `claude -p` loads and acts on: settings with hooks,
-    and project MCP servers."""
+    """Files in the reviewed tree that `claude -p` loads and acts on: settings carrying a
+    CLAUDE_HAZARD_KEYS key, and project MCP servers.
+
+    Settings are PARSED. A substring test for '"hooks"' missed the JSON-escaped key
+    "\\u0068ooks", which json.loads -- and claude -- decode to `hooks` (self-audit
+    2026-12-04). Unreadable or unparseable counts as a hazard: fail closed.
+    """
     out = []
     for p in sorted((pathlib.Path(repo) / ".claude").glob("settings*.json")):
-        if p.is_file() and '"hooks"' in p.read_text(errors="replace"):
-            out.append(f"{p} declares hooks")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            out.append(f"{p} could not be read as JSON ({type(e).__name__}), so what it "
+                       f"declares is unknown")
+            continue
+        if not isinstance(cfg, dict):
+            out.append(f"{p} is not a JSON object, so what it declares is unknown")
+            continue
+        found = []
+        for key in CLAUDE_HAZARD_KEYS:
+            node = cfg
+            for part in key.split("."):
+                node = node.get(part) if isinstance(node, dict) else None
+            if node is not None:
+                found.append(key)
+        if found:
+            out.append(f"{p} declares {', '.join(found)}")
     mcp = pathlib.Path(repo) / ".mcp.json"
     if mcp.is_file():
         out.append(f"{mcp} declares MCP servers")
@@ -3014,9 +3237,11 @@ def main():
                          f"where judges could read earlier answers; using {STATE}\n")
     # Panel output lives OUTSIDE the reviewed repo. It used to be written to
     # <repo>/.panel, which judges can read: opencode judges have read/grep/glob
-    # over their cwd and the codex judge gets a read-only sandbox rooted at the
-    # same tree. Round 1 was safe only by accident (per-judge files are written
-    # after every judge returns), but the rebuttal round, turn 2 of a --thread,
+    # over their cwd and every judge's sandbox lets it read the tree it reviews.
+    # (codex's legacy `-s read-only`, used until 2026-12-04, let it read ANY file, so
+    # it was never "rooted at the same tree".) Round 1 was safe only by accident
+    # (per-judge files are written after every judge returns), but the rebuttal
+    # round, turn 2 of a --thread,
     # and every later panel in that repo all ran with earlier answers sitting on
     # disk -- so "judges never see each other's answers" was defeated through the
     # filesystem rather than the prompt.
@@ -3041,6 +3266,11 @@ def main():
         print("null deletes a shipped judge.  'default' replaces the panel run when")
         print("--judges is absent.  A malformed config is fatal and names the bad key:")
         print("falling back to the built-in roster would run a panel you did not ask for.")
+        print("\nJudge environment: a judge CLI sees only PATH, HOME, locale, proxy and CA")
+        print("variables, its own config dir, and its own credential (an opencode judge: its")
+        print("model's provider key). Name any other variables a judge needs, comma-")
+        print("separated, in $LLM_PANEL_PASS_ENV. OPENCODE_CONFIG* and OPENCODE_PERMISSION")
+        print("are never passed: they would replace the config the trust gate checked.")
         return
 
     if a.list:
@@ -3267,7 +3497,8 @@ def main():
                          f"report a transport failure; the other judges still run\n")
 
     # Snapshot the tree BEFORE any judge runs. The config guard above is advisory -- it
-    # cannot see `OPENCODE_CONFIG_CONTENT`, tool defaults for names it does not enumerate,
+    # cannot see tool defaults for names it does not enumerate (OPENCODE_CONFIG_CONTENT and
+    # its siblings no longer reach a judge: scrubbed_env drops them),
     # or a `permission` schema it does not model -- so this is what actually observes
     # whether a judge modified the repository it was reviewing.
     # `None` means NOT TAKEN; `{}` means an EMPTY TREE. The first version used `{}` for both

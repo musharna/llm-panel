@@ -135,6 +135,16 @@ it is reviewing. The definition ships as
 `agent.panelist` block into `~/.config/opencode/opencode.jsonc`, or keep the file at the
 root of a repo you review with it — opencode reads project-local config too.
 
+### What a judge can see
+
+`codex` judges run in a codex permission profile that can read only the reviewed tree
+(plus system and codex's own install paths); a `sandbox_mode` in your codex config would
+disable it, so `llm-panel` reports that judge as `harness` instead. `claude` judges run with
+`--tools Read,Grep,Glob --restricted --strict-mcp-config`: no shell, no web, no MCP, file
+tools confined to the reviewed tree. Every judge CLI gets an allowlisted environment (PATH,
+HOME, locale, proxy and CA variables, its own config dir and credential); name anything
+else it needs in `LLM_PANEL_PASS_ENV` (comma-separated).
+
 ## Configure your roster
 
 **The built-in judge list is a default, not a fixture — it names the author's accounts.**
