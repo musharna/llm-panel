@@ -73,7 +73,7 @@ reported as `harness`:
 | `recall/aacr-upstream` | runs the panel over AACR-Bench PRs and hands the findings to **upstream's** evaluator  |
 | `recall/aacr-score`    | invokes that evaluator, and refuses to report a number from a judge that isn't running |
 | `claimlib.py`          | the one measurement boundary: reviews → span-grounded observations                     |
-| `*-controls`           | the regression suites — 1255 controls, most of them tied to a defect that shipped      |
+| `*-controls`           | the regression suites — 1302 controls, most of them tied to a defect that shipped      |
 
 ## Beside the review bots
 
@@ -132,16 +132,22 @@ to it, and `llm-panel` refuses to start an opencode judge until that agent is de
 verified read-only (exit 9) — opencode's default `build` agent will happily edit the tree
 it is reviewing. The definition ships as
 [`opencode.jsonc`](https://github.com/musharna/llm-panel/blob/main/opencode.jsonc): merge its
-`agent.panelist` block into `~/.config/opencode/opencode.jsonc`, or keep the file at the
-root of a repo you review with it — opencode reads project-local config too.
+`agent.panelist` block into `~/.config/opencode/opencode.jsonc`. A copy inside the reviewed
+repo is not loaded: judges run with `OPENCODE_DISABLE_PROJECT_CONFIG=1`. An installed
+`panelist` whose `permission.read` map leaves a secret-named file readable is refused too
+(exit 9), so re-merge the block after upgrading.
 
 ### What a judge can see
 
 `codex` judges run in a codex permission profile that can read only the reviewed tree
 (plus system and codex's own install paths); a `sandbox_mode` in your codex config would
 disable it, so `llm-panel` reports that judge as `harness` instead. `claude` judges run with
-`--tools Read,Grep,Glob --restricted --strict-mcp-config`: no shell, no web, no MCP, file
-tools confined to the reviewed tree. Every judge CLI gets an allowlisted environment (PATH,
+`--tools Read,Grep,Glob --restricted --strict-mcp-config --safe-mode`: no shell, no web, no
+MCP, no CLAUDE.md, file tools confined to the reviewed tree. In every transport, files
+named like secrets (the `--diff` list below) are denied to the judge's read tools, and the
+tree's `AGENTS.md`/`CLAUDE.md` are not loaded as instructions (codex
+`project_doc_max_bytes=0`; opencode `OPENCODE_DISABLE_PROJECT_CONFIG` and
+`OPENCODE_DISABLE_CLAUDE_CODE`). They stay readable as ordinary files. Every judge CLI gets an allowlisted environment (PATH,
 HOME, locale, proxy and CA variables, its own config dir and credential); name anything
 else it needs in `LLM_PANEL_PASS_ENV` (comma-separated).
 
@@ -251,7 +257,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: musharna/llm-panel@v0.1.9
+      - uses: musharna/llm-panel@v0.2.0
         with:
           openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
           # judges: or-glm,or-kimi,or-deepseek   timeout: "600"   extra-args: --rebut
@@ -390,15 +396,24 @@ nothing.
 ## Known limitations
 
 - **The judge roster's shipped defaults will not work for you** until you configure it.
-- **Judges can read the working tree.** `--diff` sends untracked file contents to remote
-  APIs. It withholds an untracked file's contents (listing only its name) when the file's
-  name, or a symlink's target name, matches `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
-  `id_ed25519*`, `*.p12`, `*.pfx`, `.npmrc`, `.pypirc`, `.netrc`, `credentials`,
-  `credentials.*`, `secrets.*` or `*.kdbx` (case-insensitive); `--diff-include-secrets`
-  sends them anyway. That is a filename heuristic, not a secret scanner: a key inside any
-  other untracked file is sent, the tracked diff is never filtered, and judges that read
-  the tree can open any file. Don't point it at a repo holding secrets you haven't
-  gitignored.
+- **Judges can read the working tree.** `--diff` sends untracked file contents and the
+  tracked diff to remote APIs. It withholds an untracked file's contents, or a tracked
+  file's diff (listing only the name), when the file's name, or an untracked symlink's
+  target name, matches `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`,
+  `*.p12`, `*.pfx`, `.npmrc`, `.pypirc`, `.netrc`, `credentials`, `credentials.*`,
+  `secrets.*` or `*.kdbx` (case-insensitive); `--diff-include-secrets` sends them anyway.
+  Judges' read tools are denied the same names on every run. That is a filename heuristic,
+  not a secret scanner: a key inside any other file is sent and readable. Gaps in the read
+  deny: it is case-sensitive (`.ENV` is readable); a hard link under an innocent name is
+  readable; a codex judge can still print a committed secret from git history
+  (`git show HEAD:secrets.json`); and opencode's `grep` matches inside secret-named files
+  that are not gitignored, because its permission rules match the search pattern, not the
+  file. Don't point it at a repo holding secrets you haven't gitignored.
+- **A reviewed tree can still put text in front of a judge labeled as instructions.**
+  opencode attaches the nearest `AGENTS.md` (or `CONTEXT.md`) in a subdirectory to a `read`
+  of a file beneath it, as "Instructions from: ..." (measured on 1.18.31; that path has no
+  switch). codex skills are disabled by path in `.agents/skills` and `.codex/skills`, the
+  roots codex 0.174 searches; a root a later codex adds would not be covered.
 - **Reviewing a repository means trusting its `.opencode/`, `opencode.json[c]`,
   `.claude/settings*.json` hooks and `.mcp.json`.**
   opencode loads plugins, tools and agent definitions from the tree it is pointed at, so
