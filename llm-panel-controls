@@ -2895,6 +2895,28 @@ with section("30.5 a panel with no answer at all is exit 5, not 0 (D1)"):
           {rc: r.returncode for rc, r in _acts.items()}, {0: 0, 4: 0, 5: 5, 9: 9})
     check("30.5 action.yml: exit 5 fails with a message naming it",
           "::error" in _acts[5].stdout and "no judge produced an answer" in _acts[5].stdout, True)
+    # The case block alone hid a bug in the line before it: GitHub runs `shell: bash` as
+    # `bash --noprofile --norc -e -o pipefail`, so a nonzero llm-panel exit ended the step
+    # before `rc=$?`, and exit 4 failed the job instead of posting (PR #7's own run). Run the
+    # WHOLE step that way, with a stub llm-panel returning each code. Fails on 1625a42: 4 -> 4.
+    _step = re.search(r"- name: Run the panel\n.*?run: \|\n(.*?)(?=\n    - name:|\Z)",
+                      (SRC.parent / "action.yml").read_text(), re.S).group(1)
+    _step = re.sub(r"\$\{\{[^}]*\}\}", "x", _step)
+    _bin305 = pathlib.Path(_tf26.mkdtemp())
+    _full = {}
+    for _rc in (0, 4, 5, 9):
+        (_bin305 / "llm-panel").write_text(f"#!/bin/sh\necho panel-body\nexit {_rc}\n")
+        (_bin305 / "llm-panel").chmod(0o755)
+        _go = _bin305 / f"out{_rc}"
+        _script = _bin305 / "step.sh"
+        _script.write_text(_step)
+        _r = _sp26.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(_script)],
+                       capture_output=True, text=True,
+                       env={"PATH": f"{_bin305}:/usr/bin:/bin", "RUNNER_TEMP": str(_bin305),
+                            "GITHUB_OUTPUT": str(_go), "GITHUB_WORKSPACE": str(_bin305)})
+        _full[_rc] = (_r.returncode, f"exit-code={_rc}" in (_go.read_text() if _go.exists() else ""))
+    check("30.5 the whole step under GitHub's bash -e: 0/4 post, 5 and 9 fail, code recorded",
+          _full, {0: (0, True), 4: (0, True), 5: (5, True), 9: (9, True)})
 
 with section("30.6 a provider 503 through codex is unavailable, as through opencode (D3)"):
     # The codex non-zero branch labelled "unexpected status 503 Service Unavailable"

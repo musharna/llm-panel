@@ -110,10 +110,13 @@ runs:
         # tree under review carries opencode or claude configuration the judges would
         # run, and that is a refusal worth failing the job on. 5 means no judge answered:
         # an empty panel is not a review, so fail rather than post it.
+        # `shell: bash` runs `bash -e`, and `set -uo pipefail` does not undo the -e: a bare
+        # `rc=$?` after the call was never reached on a nonzero exit, so 4 failed the job
+        # and was never posted (first seen on PR #7). Capture the code with `||`.
+        rc=0
         llm-panel -f "${{ steps.prompt.outputs.prompt }}" \
           --judges "${{ inputs.judges }}" --timeout "${{ inputs.timeout }}" \
-          --cwd "$GITHUB_WORKSPACE" ${{ inputs.extra-args }} > "$OUT"
-        rc=$?
+          --cwd "$GITHUB_WORKSPACE" ${{ inputs.extra-args }} > "$OUT" || rc=$?
         echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
         echo "panel=$OUT" >> "$GITHUB_OUTPUT"
         case "$rc" in

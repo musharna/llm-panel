@@ -41,6 +41,9 @@ a probe before it was fixed, and every fix has a control (sections 28–32) that
 - `--diff` drains git's stderr and stdout together, under a 120 s deadline (exit 7).
 - **New exit 5:** no judge produced an answer. Such a panel used to exit 0. `action.yml` fails
   the job on 5.
+- `action.yml` never posted a degraded panel: GitHub runs the step as `bash -e`, so exit 4
+  ended it before the exit code was read, and the job failed instead. Found by this PR's own
+  panel run; a control now runs the whole step the way GitHub does.
 - Only genuine usage limits are recorded as limits, and the next run's NOTE quotes the
   provider's own message. Image-capability and length stops were reported as usage limits.
 - A codex provider 5xx/overloaded error is `unavailable`, like the other transports, not
