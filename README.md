@@ -73,7 +73,7 @@ reported as `harness`:
 | `recall/aacr-upstream` | runs the panel over AACR-Bench PRs and hands the findings to **upstream's** evaluator  |
 | `recall/aacr-score`    | invokes that evaluator, and refuses to report a number from a judge that isn't running |
 | `claimlib.py`          | the one measurement boundary: reviews → span-grounded observations                     |
-| `*-controls`           | the regression suites — 1091 controls, most of them tied to a defect that shipped      |
+| `*-controls`           | the regression suites — 1255 controls, most of them tied to a defect that shipped      |
 
 ## Beside the review bots
 
@@ -134,6 +134,16 @@ it is reviewing. The definition ships as
 [`opencode.jsonc`](https://github.com/musharna/llm-panel/blob/main/opencode.jsonc): merge its
 `agent.panelist` block into `~/.config/opencode/opencode.jsonc`, or keep the file at the
 root of a repo you review with it — opencode reads project-local config too.
+
+### What a judge can see
+
+`codex` judges run in a codex permission profile that can read only the reviewed tree
+(plus system and codex's own install paths); a `sandbox_mode` in your codex config would
+disable it, so `llm-panel` reports that judge as `harness` instead. `claude` judges run with
+`--tools Read,Grep,Glob --restricted --strict-mcp-config`: no shell, no web, no MCP, file
+tools confined to the reviewed tree. Every judge CLI gets an allowlisted environment (PATH,
+HOME, locale, proxy and CA variables, its own config dir and credential); name anything
+else it needs in `LLM_PANEL_PASS_ENV` (comma-separated).
 
 ## Configure your roster
 
@@ -253,18 +263,19 @@ read the checked-out tree, not just the diff: on this repository's own 8-file
 read 282k–1.13M input tokens each and the panel billed **$0.9733** in total, kimi-k3 the
 largest share ($0.55); the slowest judge took 266 s. That is one run, measured
 2026-09-06. The job fails on
-exit 9 — the PR's tree carries `.opencode/` or claude hooks the judges would run — and
-posts the panel on 0 or 4. This repository runs it on its own pull requests
+exit 9 — the PR's tree carries `.opencode/` or claude hooks the judges would run — and on
+exit 5, when no judge answered, and posts the panel on 0 or 4. This repository runs it on its own pull requests
 (`.github/workflows/panel.yml`, installing from source).
 
 Judges reading through `codex`/`opencode`/`claude` can **read your repo**. `ollama` judges
 answer from the prompt alone with no tool loop, so they cannot verify a claim against code.
 Treat their findings accordingly.
 
-Exit codes are deliberate and `llm-panel --help` lists them: 0 every judge answered ·
+Exit codes are deliberate and `llm-panel --help` lists them: 0 at least one judge answered
+and none failed on our side (refusals and unavailable judges are named in the report) ·
 1 usage, config, or a failure of this program · 2 `--file` could not be read · 3 `--check`
 found a judge that could not answer at all · 4 degraded panel (a judge never ran — our
-failure, reported as such) · 7/8 `--diff` could not produce a diff / had nothing to review ·
+failure, reported as such) · 5 no judge produced an answer (wins over 4) · 7/8 `--diff` could not produce a diff / had nothing to review ·
 9 the opencode agent or the reviewed tree is not verified safe · 10 `--thread` is locked by
 another run · 11/12 `--repeat` out of range / a repeat suffix typed by hand · 13 illegal
 judge name · 14 none of the selected judges has its CLI installed, with the roster path in
@@ -380,7 +391,14 @@ nothing.
 
 - **The judge roster's shipped defaults will not work for you** until you configure it.
 - **Judges can read the working tree.** `--diff` sends untracked file contents to remote
-  APIs. Don't point it at a repo holding secrets you haven't gitignored.
+  APIs. It withholds an untracked file's contents (listing only its name) when the file's
+  name, or a symlink's target name, matches `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
+  `id_ed25519*`, `*.p12`, `*.pfx`, `.npmrc`, `.pypirc`, `.netrc`, `credentials`,
+  `credentials.*`, `secrets.*` or `*.kdbx` (case-insensitive); `--diff-include-secrets`
+  sends them anyway. That is a filename heuristic, not a secret scanner: a key inside any
+  other untracked file is sent, the tracked diff is never filtered, and judges that read
+  the tree can open any file. Don't point it at a repo holding secrets you haven't
+  gitignored.
 - **Reviewing a repository means trusting its `.opencode/`, `opencode.json[c]`,
   `.claude/settings*.json` hooks and `.mcp.json`.**
   opencode loads plugins, tools and agent definitions from the tree it is pointed at, so

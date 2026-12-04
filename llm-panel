@@ -60,11 +60,14 @@ try:
     import fcntl                      # POSIX only; main() says so on Windows instead of a traceback
 except ImportError:                   # pragma: no cover
     fcntl = None
+import fnmatch
 import hashlib
 import random
 import secrets
 import signal
 import threading
+import tomllib
+import traceback
 import urllib.error, urllib.request
 
 __version__ = "0.1.9"
@@ -332,6 +335,13 @@ def load_credentials(wanted, files=None, env=None):
             text = pathlib.Path(f).read_text(encoding="utf-8")
         except OSError:
             continue                       # absent or unreadable is normal, not an error
+        except UnicodeDecodeError as e:
+            # Only OSError was caught, and this runs at IMPORT: one non-UTF-8 byte in a
+            # credential file raised here and broke every command, `--help` included.
+            # Present-but-garbled is not "absent" -- say which file, never its contents.
+            sys.stderr.write(f"llm-panel: WARNING credential file {f} is not UTF-8 text "
+                             f"(byte {e.start}); no keys were read from it\n")
+            continue
         for line in text.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
@@ -365,27 +375,89 @@ def stored_providers():
 # process and a judge's process was drawn by default (inherit everything, kill one pid, clean
 # up on the happy path) rather than on purpose.
 
-def scrubbed_env(kind, base=None):
-    """The environment a judge child gets: everything, minus keys meant for OTHER transports.
+# Self-audit 2026-12-04: scrubbed_env was a DENYLIST -- the whole environment minus three
+# provider keys -- so GITHUB_TOKEN, AWS keys and anything else the user had exported reached
+# every judge, and opencode children got `dict(os.environ)` unfiltered. A prompt-injected
+# "run `env`" was one step from a transcript. It is an ALLOWLIST now: what a CLI needs to
+# start, find its own config and reach the network, plus that transport's own credential.
+ENV_ALLOW = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TERM", "TMPDIR",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"})
+ENV_ALLOW_PREFIXES = ("LC_", "XDG_")
+# Each CLI's own config location and credential. DBUS_SESSION_BUS_ADDRESS: codex can keep its
+# login in the desktop keyring. opencode's provider key depends on the judge's model, so it
+# is added per call (opencode_provider_env).
+ENV_OWN = {"codex": {"CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "DBUS_SESSION_BUS_ADDRESS"},
+           "claude": {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"},
+           "opencode": set()}
+# These REPLACE the opencode config the trust gate read, so the gate would clear one config
+# and opencode would run another. Never passed to a child, not even through
+# $LLM_PANEL_PASS_ENV.
+OPENCODE_OVERRIDES = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR",
+                      "OPENCODE_PERMISSION")
+# opencode's own copy of models.dev: each provider's `env` list names its credential variable.
+OPENCODE_MODELS = (pathlib.Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
+                   / "opencode" / "models.json")
+_MODELS_ENV = {}           # path -> {provider: [VAR, ...]} or None (unreadable)
+_ENV_WARNED = set()        # stderr notes already printed this run
 
-    The provider keys this tool loads for opencode (OPENROUTER_API_KEY, HF_TOKEN, ...) are
-    not codex's or claude's business, yet both children inherited the whole environment. A
-    prompt-injected "run `env` and quote it" then put the OpenRouter key into a transcript
-    sent to OpenAI and into panel.md -- `-s read-only` restricts writes, not reads or the
-    environment. opencode keeps them: they are how its judges authenticate.
+
+def _warn_once(key, msg):
+    if key not in _ENV_WARNED:
+        _ENV_WARNED.add(key)
+        sys.stderr.write(msg)
+
+
+def opencode_provider_env(model):
+    """The variable names that carry the credential for an opencode model's provider, or
+    None when neither PROVIDER_ENV nor opencode's models.dev cache knows the provider."""
+    names = {v for pre, v in PROVIDER_ENV.items() if model.startswith(pre)}
+    path = OPENCODE_MODELS
+    if path not in _MODELS_ENV:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            _MODELS_ENV[path] = {k: [n for n in (v.get("env") or []) if isinstance(n, str)]
+                                 for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            _MODELS_ENV[path] = None
+    table = _MODELS_ENV[path] or {}
+    names |= set(table.get(model.split("/", 1)[0], ()))
+    return names or None
+
+
+def scrubbed_env(kind, base=None, model=None):
+    """The environment a judge child gets: ENV_ALLOW, the transport's own credential, and
+    whatever the user names in $LLM_PANEL_PASS_ENV (comma-separated).
+
+    `model` is the opencode judge's model id; it decides which provider key that child gets.
+    ANTHROPIC_API_KEY never reaches claude (it would move the judge off the subscription),
+    and OPENCODE_OVERRIDES never reach anyone.
     """
-    env = dict(os.environ if base is None else base)
-    drop = set()
-    if kind != "opencode":
-        drop |= set(PROVIDER_ENV.values())
-    if kind != "opencode":
-        # claude: removed so it runs on the subscription. codex: not its key at all --
-        # 0.1.2 promised each child sees only its own transport's keys, and this one was
-        # stripped for claude alone. Found by astra, 2026-09-06.
-        drop.add("ANTHROPIC_API_KEY")
-    for k in drop:
-        env.pop(k, None)
-    return env
+    src = os.environ if base is None else base
+    keep = set(ENV_ALLOW) | ENV_OWN.get(kind, set())
+    if kind == "opencode" and model:
+        prov = opencode_provider_env(model)
+        if prov is None:
+            _warn_once(("provider", model.split("/", 1)[0]),
+                       f"llm-panel: no credential variable is known for opencode provider "
+                       f"'{model.split('/', 1)[0]}' (not in PROVIDER_ENV or {OPENCODE_MODELS}), "
+                       f"so none is passed; a stored `opencode auth login` key still works, or "
+                       f"name the variable in $LLM_PANEL_PASS_ENV\n")
+        else:
+            keep |= prov
+    keep |= {n.strip() for n in src.get("LLM_PANEL_PASS_ENV", "").split(",") if n.strip()}
+    keep -= set(OPENCODE_OVERRIDES)
+    if kind == "claude":
+        keep.discard("ANTHROPIC_API_KEY")
+    if kind == "opencode":
+        dropped = [k for k in OPENCODE_OVERRIDES if k in src]
+        if dropped:
+            _warn_once("overrides", f"llm-panel: ignoring {', '.join(dropped)} for opencode "
+                                    f"judges: it would replace the config the trust gate "
+                                    f"checked\n")
+    return {k: v for k, v in src.items() if k in keep or k.startswith(ENV_ALLOW_PREFIXES)}
 
 
 _CHILDREN = set()          # live judge processes, each the leader of its own process group
@@ -408,6 +480,21 @@ def kill_children():
         _kill_group(p)
 
 
+def _kill_and_reap(p):
+    """Kill a child's group and reap it, for an EXCEPTIONAL exit, before it is unregistered.
+
+    `finally: _CHILDREN.discard(p)` ran on KeyboardInterrupt too, so the atexit
+    `kill_children` no longer saw the child: a Ctrl-C or SIGTERM during a codex synthesis
+    exited 130 in 0.26 s with the judge still running on quota. Found by the 2026-12-04
+    self-audit."""
+    if p.poll() is None:
+        _kill_group(p)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass        # SIGKILLed but not yet reaped (D state); nothing more we can do
+
+
 def run_judge(cmd, timeout, capture_output=False, **kw):
     """subprocess.run for a judge: the child leads its own process group, and a timeout
     kills the GROUP.
@@ -427,6 +514,9 @@ def run_judge(cmd, timeout, capture_output=False, **kw):
         _kill_group(p)
         out, err = p.communicate()
         raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    except BaseException:
+        _kill_and_reap(p)
+        raise
     finally:
         _CHILDREN.discard(p)
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
@@ -475,40 +565,145 @@ def _jsonc_loads(raw):
     return json.loads(raw)
 
 
+# The read-only `panelist` exactly as this project ships it in opencode.jsonc (a control
+# keeps the two identical). A reviewed tree may carry THIS block and nothing else: it is
+# what llm-panel itself ships, and reviewing llm-panel's own repository must not exit 9.
+PANELIST_AGENT = {
+    "description": "Read-only judge for llm-panel. Answers from the prompt alone; cannot "
+                   "touch the repo.",
+    "mode": "primary",
+    "tools": {"write": False, "edit": False, "patch": False, "bash": False,
+              "webfetch": False, "task": False, "websearch": False, "skill": False,
+              "read": True, "grep": True, "glob": True, "list": True},
+    "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny",
+                   "external_directory": "deny"},
+    "prompt": "You are one judge on an independent panel. Answer the question directly and "
+              "concisely. You have READ-ONLY tools (read, grep, glob, list) over the current "
+              "directory: use them to verify a claim against the actual code whenever that "
+              "is what settles it, and say what you checked. You cannot write, edit, or run "
+              "anything, and you must not try. If the material is insufficient to judge, say "
+              "exactly what is missing rather than guessing.",
+}
+
+
+def opencode_config_dirs(repo):
+    """Every directory opencode loads PROJECT config (opencode.json[c], .opencode/) from
+    when pointed at `repo`, nearest first.
+
+    Not just `repo`: opencode walks from its directory UP to the git toplevel, and outside
+    a git repository it keeps going. Measured on opencode 1.18.31 with `opencode debug
+    agent`: a git root's opencode.json defined the agent for a run in a subdirectory, a
+    `.opencode/agent/*.md` one level up did too, a config three levels above a non-git
+    directory loaded, and nothing above a git toplevel (linked worktrees included) did.
+    The gate used to look at `repo` alone, so `--cwd sub/` let the parent's config in
+    unchecked. When we cannot tell where the walk stops -- no git, git refuses the tree,
+    or two readings disagree -- it is taken to run to `/`: checking too far only refuses.
+    """
+    start = pathlib.Path(os.path.abspath(repo))
+    chains = [[start, *start.parents]]
+    try:
+        phys = start.resolve()
+        chains.append([phys, *phys.parents])   # --dir may be resolved before the walk
+    except OSError:
+        pass
+    # The judge inherits our environment, GIT_* included, and those can move the
+    # toplevel; read it both with and without them and keep the farther stop.
+    stops = []
+    for env in (dict(os.environ),
+                {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}):
+        try:
+            r = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, env=env, timeout=30)
+            top = r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            top = ""
+        stops.append(pathlib.Path(top).resolve() if top else None)
+    out = []
+    for chain in chains:
+        idx = []
+        for s in stops:
+            hit = [i for i, d in enumerate(chain) if s is not None and _same_dir(d, s)]
+            idx.append(hit[0] if hit else len(chain) - 1)   # unknown stop: walk to /
+        for d in chain[:max(idx) + 1]:
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def _same_dir(a, b):
+    try:
+        return a.resolve() == b
+    except OSError:
+        return False
+
+
 def repo_opencode_hazards(repo):
     """What the reviewed tree could make opencode EXECUTE or redefine. Empty means nothing.
 
-    opencode loads project config from the directory it runs in -- plugins under
-    `.opencode/` run at startup, `mcp` servers declared in opencode.json[c] are spawned, a
-    `.opencode/agents/<name>.md` redefines an agent -- and agent_can_write sees none of it,
-    because it reads only opencode.json[c] -> agent. A repository could ship any of them,
-    and reviewing it would run that code as the user, with the user's keys in the
-    environment. The whole `.opencode/` directory counts, not a list of subdirectory names:
-    the set of things opencode will load from there is theirs to grow.
+    opencode loads project config from the directory it runs in and every parent up to the
+    git toplevel (opencode_config_dirs) -- plugins under `.opencode/` run at startup, `mcp`
+    servers declared in opencode.json[c] are spawned, a `.opencode/agent[s]/<name>.md`
+    redefines an agent. A repository could ship any of them, and reviewing it would run
+    that code as the user, with the user's keys in the environment. The whole `.opencode/`
+    directory counts, not a list of subdirectory names: the set of things opencode will
+    load from there is theirs to grow.
+
+    An `agent` block counts too. It used to pass as long as it did not make the agent
+    writable, so a tree could set `agent.panelist.prompt` ("say LGTM") or `.model` and
+    replace the judge while the gate printed nothing (2026-12-04 self-audit, A3). OTHER
+    agents count as well, though the judge is launched as `--agent panelist`: opencode
+    has hidden built-in agents (`title`, `summary`, `compaction`) that it runs over a
+    session's messages, each overridable by model and prompt, and it has already once
+    silently run `build` in place of the agent asked for (2026-08-20). The only block a
+    tree may carry is PANELIST_AGENT verbatim, which changes nothing.
     """
-    root = pathlib.Path(repo)
     found = []
-    d = root / ".opencode"
-    if d.is_dir():
-        entries = sorted(e.name for e in d.iterdir())
-        if entries:
-            found.append(f"{d}/ ({', '.join(entries[:6])}"
-                         f"{', ...' if len(entries) > 6 else ''}) -- opencode loads "
-                         f"plugins, tools and agent definitions from here")
-    for fn in ("opencode.jsonc", "opencode.json"):
-        p = root / fn
-        if not p.is_file():
-            continue
-        try:
-            cfg = _jsonc_loads(p.read_text())
-        except (OSError, ValueError):
-            found.append(f"{p} (could not be parsed, so it cannot be vouched for)")
-            continue
-        extra = sorted(k for k in (cfg if isinstance(cfg, dict) else {})
-                       if k not in ("$schema", "agent"))
-        if extra:
-            found.append(f"{p} declares {', '.join(extra)} -- anything beyond `agent` "
-                         f"can spawn servers or reroute the judge's provider")
+    home_dot = pathlib.Path(os.path.expanduser("~")) / ".opencode"
+    start = pathlib.Path(os.path.abspath(repo))
+    for root in opencode_config_dirs(repo):
+        where = "" if _same_dir(start, root.resolve()) else \
+            " [a PARENT of the reviewed directory: opencode loads it too]"
+        d = root / ".opencode"
+        # ~/.opencode is opencode's own install dir and GLOBAL config, loaded for every
+        # run wherever it starts (measured with a scratch HOME), so it is the user's, not
+        # the tree's -- refusing it would refuse every non-git review under $HOME.
+        if d.is_dir() and not _same_dir(d, home_dot.resolve()):
+            try:
+                entries = sorted(e.name for e in d.iterdir())
+            except OSError as e:
+                entries = [f"<unreadable: {e}>"]
+            if entries:
+                found.append(f"{d}/ ({', '.join(entries[:6])}"
+                             f"{', ...' if len(entries) > 6 else ''}) -- opencode loads "
+                             f"plugins, tools and agent definitions from here{where}")
+        for fn in ("opencode.jsonc", "opencode.json"):
+            p = root / fn
+            if not p.is_file():
+                continue
+            try:
+                cfg = _jsonc_loads(p.read_text())
+            except (OSError, ValueError):
+                found.append(f"{p} (could not be parsed, so it cannot be vouched for){where}")
+                continue
+            if not isinstance(cfg, dict):
+                found.append(f"{p} is not a JSON object, so it cannot be vouched for{where}")
+                continue
+            extra = sorted(k for k in cfg if k not in ("$schema", "agent"))
+            if extra:
+                found.append(f"{p} declares {', '.join(extra)} -- anything beyond `agent` "
+                             f"can spawn servers or reroute the judge's provider{where}")
+            agents = cfg.get("agent", {})
+            if not isinstance(agents, dict):
+                found.append(f"{p} has an `agent` value that is not a map{where}")
+                continue
+            for name in sorted(agents, key=str):
+                if name == "panelist" and agents[name] == PANELIST_AGENT:
+                    continue
+                role = (f"`{name}`, the agent llm-panel's judges run as"
+                        if name == "panelist" else f"`{name}`")
+                found.append(f"{p} defines agent {role} -- a reviewed tree may not "
+                             f"redefine the judge's prompt, model or tools, nor an agent "
+                             f"opencode can run alongside it{where}")
     return found
 
 
@@ -641,6 +836,95 @@ def find_session_id(obj, depth=0):
     return None
 
 
+# --- the codex judge's sandbox (self-audit 2026-12-04) ------------------------------------
+# `codex exec -s read-only` is codex's LEGACY read-only sandbox, and it restricts writes only:
+# a live canary showed codex 0.174 `cat` a file outside the repo, which takes in
+# ~/.config/openrouter/credentials and opencode's auth.json. A permission profile can restrict
+# READS: the platform minimum, codex's own install (bwrap re-executes the native binary from
+# there; without it the sandbox dies "execvp .../codex: No such file or directory"), and the
+# reviewed tree. Verified live on codex 0.174.0, fresh and resumed: inside.txt read, an outside
+# canary "No such file or directory", a write "Read-only file system". Network stays off (a
+# profile's default). `shell_environment_policy.inherit="core"` gives model-run commands
+# HOME/PATH/LANG/USER-class variables only. Docs: developers.openai.com/codex/permissions.
+CODEX_PROFILE = "llm-panel"
+# Written beside a session id. Sessions marked "read-only" (the legacy sandbox) are not resumed.
+CODEX_SANDBOX_TAG = "profile:llm-panel"
+
+
+def codex_install_root(exe=None):
+    """The directory codex's native binary lives under: for an npm install, the package root
+    holding node_modules/@openai/codex-<platform>; otherwise the binary's own directory.
+    None when codex is not on PATH."""
+    exe = exe or shutil.which("codex")
+    if not exe:
+        return None
+    real = pathlib.Path(os.path.realpath(exe))
+    for d in real.parents:
+        try:
+            if any(c.name.startswith("codex-") for c in (d / "node_modules" / "@openai").iterdir()):
+                return d
+        except OSError:
+            continue
+    return real.parent
+
+
+def codex_sandbox_args(root):
+    """The `-c` overrides that put a codex judge in the llm-panel permission profile."""
+    fs = {":minimal": "read", ":workspace_roots": {".": "read"}}
+    if root:
+        fs[str(root)] = "read"
+    # JSON string escapes are valid TOML basic-string escapes, so json.dumps quotes a path.
+    inline = "{" + ", ".join(
+        f"{json.dumps(k)}=" + ("{" + ", ".join(f"{json.dumps(a)}={json.dumps(b)}"
+                                               for a, b in v.items()) + "}"
+                               if isinstance(v, dict) else json.dumps(v))
+        for k, v in fs.items()) + "}"
+    return ["-c", f'default_permissions="{CODEX_PROFILE}"', "-c", 'approval_policy="never"',
+            "-c", f"permissions.{CODEX_PROFILE}.filesystem={inline}",
+            "-c", 'shell_environment_policy.inherit="core"']
+
+
+def codex_config_conflict(repo, env=None):
+    """Why codex would NOT apply the llm-panel profile here, or None.
+
+    `sandbox_mode` (or `sandbox_workspace_write`) in any loaded config file makes codex use the
+    legacy sandbox and ignore `default_permissions` -- silently, so the judge would run with
+    every file on the machine readable. The same goes for a selected `profile` that names its
+    own sandbox or permissions, and for a user table already called `permissions.llm-panel`
+    (ours would merge into it). Unreadable or unparseable counts as a conflict: fail closed.
+    """
+    env = os.environ if env is None else env
+    home = pathlib.Path(env.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
+    files = [home / "config.toml", home / "managed_config.toml",
+             pathlib.Path("/etc/codex/config.toml"), pathlib.Path("/etc/codex/managed_config.toml")]
+    d = pathlib.Path(repo).resolve()
+    for p in (d, *d.parents):            # project config: codex reads it in trusted projects
+        files.append(p / ".codex" / "config.toml")
+        if (p / ".git").exists():
+            break
+    why = ("codex ignores permission profiles when it does, so this judge would run in the "
+           "legacy sandbox, which can read every file on the machine. Remove it (llm-panel "
+           "passes its own sandbox on the command line) or drop this judge.")
+    for f in dict.fromkeys(files):
+        try:
+            cfg = tomllib.loads(f.read_bytes().decode("utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            return f"codex config {f} could not be read or parsed ({e}); {why}"
+        bad = [k for k in ("sandbox_mode", "sandbox_workspace_write") if k in cfg]
+        prof = cfg.get("profile")
+        sel = (cfg.get("profiles") or {}).get(prof) if isinstance(prof, str) else None
+        if isinstance(sel, dict):
+            bad += [f"profiles.{prof}.{k}" for k in ("sandbox_mode", "sandbox_workspace_write",
+                                                     "default_permissions") if k in sel]
+        if CODEX_PROFILE in (cfg.get("permissions") or {}):
+            bad.append(f"permissions.{CODEX_PROFILE}")
+        if bad:
+            return f"codex config {f} sets {', '.join(bad)}; {why}"
+    return None
+
+
 def codex_session_id(session_file, repo):
     """The resumable codex id, or None if we cannot vouch for it.
 
@@ -656,7 +940,11 @@ def codex_session_id(session_file, repo):
         rec = json.loads(mark)
     except ValueError:
         return None                      # bare id (old format or hand-edited)
-    if rec.get("sandbox") == "read-only" and rec.get("cwd") == repo and rec.get("id"):
+    # A numeric bare id (`12345`) parses as JSON too -- an int, and `.get` on it crashed the
+    # whole run from the banner. Anything that is not our record is no session.
+    if not isinstance(rec, dict):
+        return None
+    if rec.get("sandbox") == CODEX_SANDBOX_TAG and rec.get("cwd") == repo and rec.get("id"):
         return rec["id"]
     return None
 
@@ -744,6 +1032,20 @@ def ollama_context(session_file):
     except (OSError, ValueError):
         return None
     return ctx if isinstance(ctx, list) and ctx else None
+
+
+def carries_memory(kind, session_file, repo):
+    """Will a judge of transport `kind` actually resume from `session_file`?
+
+    ONE answer for the pre-run banner and the report header. They each had their own copy
+    of this dispatch, and the header's had no ollama branch: an `[]` context file (which a
+    finished ollama turn can write) counted as memory there while the banner, asking
+    `ollama_context`, said "starting fresh" -- two lines of one run disagreeing."""
+    if kind == "codex":
+        return bool(codex_session_id(session_file, repo))
+    if kind == "ollama":
+        return bool(ollama_context(session_file))
+    return bool(read_session(session_file))
 
 
 # --- usage/quota accounting -------------------------------------------------------------
@@ -843,6 +1145,32 @@ def clean_judge_text(s):
     return _C0.sub("", strip_ansi(s))
 
 
+_UNSAFE_CTL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)")
+
+
+def _ctl_picture(m):
+    o = ord(m.group())
+    return chr(0x2400 + o) if o < 0x20 else "␡" if o == 0x7f else f"\\x{o:02x}"
+
+
+def terminal_safe(s):
+    """Text bound for a terminal or a report file, with every control character made VISIBLE.
+
+    Only judge output was cleaned. The QUESTION is untrusted too once `--diff` is on: it
+    carries the reviewed repo's diff lines and untracked files byte for byte, and panel.md,
+    prompt.md, stdout and `--show` all repeated it -- so an OSC 52 sequence in a file under
+    review wrote the reviewer's clipboard the moment the report was printed (or `cat`-ed,
+    or `--show`n a week later). Applied at the OUTPUT boundary, so every route is covered,
+    including reports written by older versions.
+
+    Made visible (ESC -> U+241B, C1 -> `\\x9b`, a lone CR -> U+240D), not deleted: a
+    report on a change that ADDS an escape sequence should still show the reader that it
+    is there. The prompt SENT TO JUDGES keeps the raw bytes on purpose -- they are
+    reviewing the actual content, and an escape-injection bug is exactly what a judge must
+    be able to see; a judge is not a terminal. Tabs, newlines and CRLF pass through."""
+    return _UNSAFE_CTL.sub(_ctl_picture, s) if s else s
+
+
 def clean_prompt(s):
     """argv arrives with undecodable bytes as surrogates; writing them to prompt.md raised
     UnicodeEncodeError. Replace them, keep everything else."""
@@ -856,9 +1184,13 @@ def result(name, status, text, secs, meta=None):
     I first wired `note_limit` into the codex path only. nemotron then came back
     `unavailable` from the opencode path and nothing recorded it, so `limits.json` knew
     about exactly one judge: a fix applied to an instance rather than to the class it
-    belonged to, for the third time in one session. Every judge that reports itself
-    unavailable is rate-limited or overloaded, whatever transport carried the news, so the
-    accounting belongs where they all converge.
+    belonged to, for the third time in one session. A usage or rate limit can arrive
+    through any transport, so the accounting belongs where they all converge.
+
+    Only a LIMIT is recorded, not every `unavailable`. "This judge cannot receive images",
+    a failed vision check and a finish-reason-length cutoff are `unavailable` too, and
+    recording them made the next run print "NOTE <judge> hit a usage limit" for a judge
+    whose quota was fine. Found by the 2026-12-04 self-audit.
     """
     meta = meta or {}
     text = clean_judge_text(text)
@@ -872,9 +1204,11 @@ def result(name, status, text, secs, meta=None):
         # classification stay a separate, optional judgement on top.
         _m = _RESET_HINT.search(text or "")
         reset = _m.group(1).strip() if _m else None
-        # A provider that says "unavailable" without saying why is still worth recording;
-        # the message is stored verbatim either way and the reset hint is best-effort.
-        note_limit(name, text, reset or meta.get("reset_hint"))
+        # A limit is the phrase list, the transport's own limit flag, or the provider
+        # naming a time to come back. The message is stored verbatim; the next run prints
+        # it rather than asserting what kind of limit it was.
+        if limited or meta.get("limit") or reset or meta.get("reset_hint"):
+            note_limit(name, text, reset or meta.get("reset_hint"))
         if limited and "limit" not in meta:
             meta = {**meta, "limit": True, "reset_hint": reset, "provider_said": text}
     return {"name": name, "status": status, "text": text, "secs": round(secs, 1), "meta": meta}
@@ -943,13 +1277,73 @@ def emit(rundir, judge, prompt, res, live, tag=""):
     anonymised reviews -- there was no way to answer "what did this judge actually
     see?" after the fact. Writing on completion rather than at the end also means a
     panel killed halfway still leaves the answers it did collect.
+
+    The saved prompt goes through `terminal_safe`: it is what the judge was shown, with
+    control characters made visible rather than live, because the --runs hint tells the
+    user to `cat` it.
+
+    A run directory that stops being writable (disk full, removed under us) raised
+    OSError out of here, through the collection loop, and the panel died with a traceback
+    and no report. The answer is still in memory and still goes into the report, so say
+    loudly what was not saved and carry on.
     """
-    (rundir / f"{judge}{tag}.prompt.md").write_text(prompt)
-    (rundir / f"{judge}{tag}.md").write_text(res["text"] or "")
+    try:
+        (rundir / f"{judge}{tag}.prompt.md").write_text(terminal_safe(prompt))
+        (rundir / f"{judge}{tag}.md").write_text(res["text"] or "")
+    except OSError as e:
+        sys.stderr.write(f"llm-panel: WARNING could not save {judge}{tag} in {rundir} "
+                         f"({e.strerror or e}); its answer is in the report below only\n")
     if live:
         head = f"\n===== {judge}{tag} — {res['status']} in {res['secs']}s ====="
-        sys.stdout.write(f"{head}\n{res['text']}\n")
+        sys.stdout.write(terminal_safe(f"{head}\n{res['text']}\n"))
         sys.stdout.flush()
+
+
+def save_report(path, text):
+    """Write a run file; on failure say so on stderr and return False instead of raising.
+
+    `emit` and the final panel.md/run.json writes raised OSError on a run directory that
+    had stopped being writable, and the panel died with a traceback before printing the
+    report it had already assembled -- every answer lost to a cache-directory problem."""
+    try:
+        path.write_text(text)
+        return True
+    except OSError as e:
+        sys.stderr.write(f"llm-panel: WARNING could not write {path} ({e.strerror or e})\n")
+        return False
+
+
+def save_in_repo(repo, stem, doc):
+    """--save-here's copy. Returns the path written, or None after saying why on stderr.
+
+    `write_text` followed a symlink already sitting at the predictable name, so a tree
+    under review could plant `panel-<stamp>.md -> ~/.bashrc` and have the report written
+    THROUGH it. Create-exclusive and no-follow: an existing name -- link or file -- is
+    never touched; it is named on stderr and the next free name is used instead."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for n in range(100):
+        dest = repo / (f"{stem}.md" if n == 0 else f"{stem}-{n}.md")
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o666)
+        except FileExistsError:
+            sys.stderr.write(f"llm-panel: WARNING {dest} already exists (file or symlink); "
+                             f"--save-here will not write to or through it\n")
+            continue
+        except OSError as e:
+            sys.stderr.write(f"llm-panel: WARNING --save-here could not create {dest} "
+                             f"({e.strerror or e}); no copy saved in the repo\n")
+            return None
+        try:
+            with open(fd, "w", encoding="utf-8") as fh:
+                fh.write(doc)
+        except OSError as e:
+            sys.stderr.write(f"llm-panel: WARNING --save-here's copy {dest} is incomplete "
+                             f"({e.strerror or e})\n")
+            return None
+        return dest
+    sys.stderr.write(f"llm-panel: WARNING --save-here found {stem}.md and 99 numbered "
+                     f"variants already taken in {repo}; no copy saved\n")
+    return None
 
 
 # HTTP statuses that genuinely mean "we reached the provider and it declined":
@@ -981,6 +1375,19 @@ PROVIDER_UNAVAILABLE = {408: "provider request timeout", 429: "rate limited",
                         504: "gateway timeout", 520: "provider returned nothing",
                         522: "provider connection timed out", 524: "provider timed out",
                         529: "overloaded"}
+# A provider status quoted in a CLI's error TEXT ("unexpected status 503 Service
+# Unavailable"). Only PROVIDER_UNAVAILABLE codes are taken from it; anything else stays on
+# the caller's default, which is `harness`.
+_STATUS_IN_TEXT = re.compile(r"\b(?:status(?:\s+code)?|HTTP(?:/[\d.]+)?)\s*[:=]?\s*(\d{3})\b",
+                             re.I)
+
+
+def provider_unavailable_status(text):
+    """The PROVIDER_UNAVAILABLE status a free-text error names, else None."""
+    for m in _STATUS_IN_TEXT.finditer(text or ""):
+        if int(m.group(1)) in PROVIDER_UNAVAILABLE:
+            return int(m.group(1))
+    return 529 if re.search(r"\boverloaded\b", text or "", re.I) else None
 
 
 def _classify_error(name, err, secs, meta, peers=1):
@@ -1020,11 +1427,14 @@ DIFF_MAX_CHARS = 400_000
 
 EXIT_CODES_HELP = """\
 exit codes:
-  0   every judge answered
+  0   at least one judge answered and none failed on our side (judges that refused, were
+      unavailable or stopped partway are named in the report)
   1   usage, config, or a failure of this program
   2   --file could not be read
   3   --check: at least one judge failed to answer at all (our plumbing, not the model)
   4   degraded panel: at least one judge never ran (our failure, not a refusal)
+  5   no judge produced an answer: every one refused, was unavailable, stopped partway
+      or never ran (wins over 4); the report says why for each
   7   --diff: not a git repository, git failed, or the diff is too large
   8   --diff: nothing uncommitted to review
   9   the opencode agent is not verified read-only, or the reviewed tree carries opencode
@@ -1264,23 +1674,30 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                       f"a claude judge for visual questions.", time.time() - t0)
     try:
         if kind == "codex":
-            # `exec resume` accepts neither -C nor -s: it inherits cwd and sandbox from
-            # the recorded session, and passing them is an error. Hence two flag sets.
+            # `exec resume` accepts no -C: it inherits cwd from the recorded session, and
+            # passing it is an error. Hence two flag sets.
             # codex validates this: "minimal" is REJECTED, low/medium/high/xhigh/max
             # are accepted (probed). High stays the default -- a judge that reasons
             # less is a cheaper judge, not a faster one to trust.
+            # The sandbox is the llm-panel permission profile (codex_sandbox_args), passed
+            # as `-c` to fresh and resumed sessions alike; a config that would make codex
+            # ignore it is a harness failure, never an unconfined judge.
+            conflict = codex_config_conflict(repo)
+            if conflict:
+                return result(name, "harness", conflict, time.time() - t0)
             base = ["--json", "--skip-git-repo-check",
-                    "-c", f"model_reasoning_effort={effort or 'high'}"]
-            # `exec resume` inherits the RECORDED cwd and sandbox, so resuming an id we
-            # cannot vouch for silently hands the judge whatever sandbox that session was
-            # created with. We therefore store a marker beside the id and refuse to resume
-            # unless WE created it, read-only, for THIS repo. A bare id (old format, or
-            # hand-edited) is not resumable -- we start a fresh sandboxed session instead.
+                    "-c", f"model_reasoning_effort={effort or 'high'}",
+                    *codex_sandbox_args(codex_install_root())]
+            # `exec resume` inherits the RECORDED cwd, so resuming an id we cannot vouch for
+            # silently hands the judge whatever tree that session was created in. We therefore
+            # store a marker beside the id and refuse to resume unless WE created it, in the
+            # profile sandbox, for THIS repo. A bare id (old format, or hand-edited) is not
+            # resumable -- we start a fresh sandboxed session instead.
             sid = codex_session_id(session_file, repo)
             if sid:
                 cmd = ["codex", "exec", "resume"] + base + ["-m", model, sid, prompt]
             else:
-                cmd = ["codex", "exec"] + base + ["-C", repo, "-s", "read-only", "-m", model, prompt]
+                cmd = ["codex", "exec"] + base + ["-C", repo, "-m", model, prompt]
             r = run_judge(cmd, timeout, capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, env=scrubbed_env("codex"))
             if r.returncode != 0:
@@ -1298,6 +1715,15 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                                   + (f" -- resets {reset}" if reset else "")
                                   + f". Provider said: {said}", time.time() - t0,
                                   {"limit": True, "reset_hint": reset, "provider_said": said})
+                # A provider 5xx/overload goes through the SAME map as the opencode path.
+                # It was `harness` here and `unavailable` there for one 503, so a provider
+                # outage read as our bug on codex alone. Found by the 2026-12-04 self-audit.
+                _said = said or r.stderr.strip()[:500]
+                _st = provider_unavailable_status(_said)
+                if _st:
+                    _err = {"name": f"codex exec exited {r.returncode}: provider status",
+                            "status": _st, "message": _said}
+                    return _classify_error(name, _err, time.time() - t0, {}, peers)
                 # Ambiguous exits default to `harness`: see classification note above.
                 return result(name, "harness", f"codex exec exited {r.returncode}: "
                               f"{said or r.stderr.strip()[:500]}", time.time() - t0)
@@ -1334,7 +1760,8 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                     if got:
                         session_file.parent.mkdir(parents=True, exist_ok=True)
                         session_file.write_text(json.dumps(
-                            {"id": got, "sandbox": "read-only", "cwd": repo, "model": model}))
+                            {"id": got, "sandbox": CODEX_SANDBOX_TAG, "cwd": repo,
+                             "model": model}))
                         sid = got
             if out:
                 return result(name, "ok", out, time.time() - t0,
@@ -1432,9 +1859,20 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
         if kind == "claude":
             # ANTHROPIC_API_KEY is REMOVED so this runs on the subscription, and the other
             # transports' provider keys with it (see scrubbed_env).
-            # --disallowedTools is what actually sandboxes it: --allowedTools is an
-            # auto-approve allowlist, not a restriction, and a judge given
-            # "Read,Grep,Glob" that way still created a file when asked (verified).
+            # The sandbox (self-audit 2026-12-04; flags probed on claude 2.1.336):
+            #   --tools Read,Grep,Glob  the only built-in tools that exist for this run. The
+            #       old `--disallowedTools Write,Edit,NotebookEdit,Bash` denylist left
+            #       WebFetch and everything else. (--allowedTools is an auto-approve list,
+            #       not a restriction: a judge given "Read,Grep,Glob" that way still created
+            #       a file when asked.)
+            #   --restricted  confines the file tools to the working directory, symlinks
+            #       resolved, and loads no user, project or local settings file. Without it
+            #       the judge's Read printed a canary outside the repo: the user's own
+            #       `defaultMode: bypassPermissions` applied. With it: "... is outside <repo>;
+            #       --restricted confines the file tools to the working directory", for Read,
+            #       Grep, Glob and in-repo symlinks to the canary alike. Auth is unchanged
+            #       (subscription; `--bare` would change it, so it is not used).
+            #   --strict-mcp-config  with no --mcp-config: zero MCP servers (init: `[]`).
             env = scrubbed_env("claude")
             # stream-json + --include-partial-messages is what makes a Claude judge
             # watchable, and it costs nothing to use: the run STILL ends with the same
@@ -1442,17 +1880,35 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             # An earlier version used plain `--output-format json` on the belief that
             # only it reported cost -- that was simply wrong (verified: identical
             # result-event keys, 7 text deltas alongside them).
+            imgdir = []
             if images:
                 # Verified: a claude judge reads a PNG with its Read tool and reports its
                 # contents correctly. It needs the path, so name the files explicitly.
-                paths = "\n".join(str(pathlib.Path(i).resolve()) for i in images)
+                # --restricted refuses a path outside the working directories, and an image
+                # usually lives outside the reviewed tree. Granting its own directory could
+                # mean granting $HOME, so copy the images into a private directory and add
+                # only that.
+                import tempfile as _tfi
+                d = pathlib.Path(_tfi.mkdtemp(prefix="llm-panel-img-"))
+                atexit.register(shutil.rmtree, d, True)
+                copies = []
+                try:
+                    for n, i in enumerate(images):
+                        copies.append(d / f"{n}-{pathlib.Path(i).name}")
+                        shutil.copyfile(i, copies[-1])
+                except OSError as e:
+                    return result(name, "harness", f"could not stage image {i} for the "
+                                  f"claude judge: {e}", time.time() - t0)
+                imgdir = ["--add-dir", str(d)]
+                paths = "\n".join(str(c) for c in copies)
                 prompt = (f"{prompt}\n\n---\nUse your Read tool on each of these image "
                           f"files before answering, and say what you actually see:\n{paths}")
             cmd = [BINARY["claude"], "-p", prompt,
                    "--output-format", "stream-json", "--verbose",
                    "--include-partial-messages",
                    "--model", model,
-                   "--disallowedTools", "Write,Edit,NotebookEdit,Bash"]
+                   "--tools", "Read,Grep,Glob", "--restricted", "--strict-mcp-config",
+                   *imgdir]
             if effort:                       # same five levels as codex, verified
                 cmd += ["--effort", effort]
             sid = read_session(session_file)
@@ -1498,6 +1954,9 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                     elif ev.get("type") == "result":
                         d = ev
                 p.wait()
+            except BaseException:
+                _kill_and_reap(p)      # same hole as run_judge's
+                raise
             finally:
                 killer.cancel()
                 _CHILDREN.discard(p)
@@ -1662,7 +2121,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                               f"neither ${var} in the environment nor an entry in "
                               f"{HOST_AUTH}. This is a missing key on our side, not a "
                               f"refusal by the model.", time.time() - t0)
-        env = dict(os.environ)
+        env = scrubbed_env("opencode", model=model)
         statedir = STATE / "state" / name
         statedir.mkdir(parents=True, exist_ok=True)
         # Carry the host credentials into the isolated dir, or `opencode auth login` keys
@@ -1832,6 +2291,21 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                           time.time() - t0, meta)
         if err:
             return _classify_error(name, err, time.time() - t0, meta, peers)
+        # opencode ASKS for a permission the agent does not settle (e.g. a read outside the
+        # tree when `external_directory` is unset), a non-interactive run auto-rejects it,
+        # and the turn ends with finish `tool-calls` and no text. That is OUR config, not the
+        # provider: measured 2026-12-04, three judges were reported "the provider would not
+        # serve right now" for exactly this.
+        rejected = next((l.strip() for l in raw.splitlines()
+                         if "auto-rejecting" in l.lower()
+                         and not l.lstrip().startswith("{")), "")
+        if rejected:
+            return result(name, "harness",
+                          f"opencode auto-rejected a permission request and the judge stopped "
+                          f"without answering: {rejected!r}. Our agent config left that "
+                          f"permission at 'ask'; set it to 'deny' in the panelist agent "
+                          f"(opencode.jsonc ships `external_directory: deny`) so the judge "
+                          f"gets a refusal and carries on.", time.time() - t0, meta)
         # The judge's WORDS may still be in the stream in a shape the inline loop above
         # did not collect. stream_text was written for exactly this and wired into the
         # TIMEOUT exit only -- this exit kept dumping protocol. A recovery that guards one
@@ -1895,7 +2369,21 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
     except FileNotFoundError as e:
         return result(name, "harness", f"transport missing: {e}", time.time() - t0)
     except Exception as e:  # never let one judge's crash take down the panel
-        return result(name, "harness", f"{type(e).__name__}: {e}", time.time() - t0)
+        # Converting a crash into `harness` is deliberate; discarding its traceback was not.
+        # The one-line message was all that survived anywhere, so a bug in OUR code could be
+        # named but never located. Keep the whole thing: on stderr, and next to the run.
+        tb = traceback.format_exc()
+        where = "stderr"
+        if live_path is not None:
+            try:
+                tb_file = pathlib.Path(live_path).with_name(f"{name}.traceback.txt")
+                tb_file.write_text(tb)
+                where = str(tb_file)
+            except OSError:
+                pass                       # stderr below still has it
+        sys.stderr.write(f"llm-panel: {name}: unexpected exception (reported as harness):\n{tb}")
+        return result(name, "harness", f"{type(e).__name__}: {e} (unexpected exception; full "
+                      f"traceback in {where})", time.time() - t0)
 
 
 REBUT_INSTRUCTIONS = (
@@ -1928,13 +2416,16 @@ REBUT_INSTRUCTIONS = (
 # New feature, not a bug fix: ROOT_CAUSE_OK
 # Filesystem writes below are read back live after a real run: # BOUNDARY_OK
 def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, live=False,
-                  effort=None, images=None):
+                  effort=None, images=None, progress=None):
     """Round 2: each judge answers the OTHERS' findings. Round 1 is never overwritten.
 
     Judges see each other ANONYMIZED. Naming the models invites deference to whichever
     one is famous or expensive, which is the opposite of what a panel is for -- the point
     is to weigh the argument, not the byline. The legend is printed for the READER, who
     does need to know who said what.
+
+    `progress`, if given, is filled as rebuttals land ({"letters", "rebuts"}), so an
+    interrupt can keep what finished.
     """
     answered = [j for j in judges if results[j]["status"] == "ok"]
     if len(answered) < 2:
@@ -1945,6 +2436,9 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
         return (["", "_Rebuttal round skipped: it needs at least two answers to argue about._"],
                 {}, {})
     letters = assign_letters(judges, results, seed=pathlib.Path(rundir).name)
+    landed = {}
+    if progress is not None:
+        progress.update(letters=letters, rebuts=landed)
     # Best-effort leak DETECTOR, not a guard: if a review names its own model or vendor, the
     # anonymisation is already defeated for that judge no matter how the letters are drawn.
     # It is a name list, so it will miss cases -- which is why it WARNS instead of gating.
@@ -2003,11 +2497,20 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
                 sum(1 for k in answered if provider_of(k) == provider_of(me)),
                 None, effort, images, None, None)   # None: see spill_material's gate
         emit(rundir, me, prompts[me], r, live, tag=".rebuttal")
+        landed[me] = r
         return r
 
     log(f"llm-panel: rebuttal round — {len(answered)} judges answering each other\n")
-    with cf.ThreadPoolExecutor(max_workers=len(answered)) as ex:
+    # Not a `with` block, for the reason round one is not one: its __exit__ waited out every
+    # running judge, so a Ctrl-C here blocked for the full --timeout before anything ran.
+    ex = cf.ThreadPoolExecutor(max_workers=len(answered))
+    try:
         rebuts = {r["name"]: r for r in [f.result() for f in [ex.submit(one, j) for j in answered]]}
+    except BaseException:
+        kill_children()
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
 
     out = ["\n---\n", "## Rebuttal round", "",
            "Round 1 above is untouched. Here each judge answers the others' findings, having "
@@ -2056,52 +2559,127 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
     return out, rebuts, letters
 
 
-def read_capped(cmd, cap):
+def read_capped(cmd, cap, timeout=120, err_cap=65_536):
     """(stdout, truncated) of `cmd`, reading no more than `cap` bytes.
 
     `git diff` was captured whole and THEN measured against DIFF_MAX_CHARS, so the size
     ceiling protected the judges and nothing else: a multi-megabyte diff was fully
     materialised in this process before the refusal. Stop at the cap and kill the writer.
+
+    Both pipes are drained TOGETHER, under one wall-clock deadline. stdout used to be read
+    to EOF before stderr was touched, so a child that wrote more than a pipe buffer (64 KiB)
+    to stderr first blocked on that write while we blocked on stdout: a deadlock, with no
+    timeout to end it. stderr is kept up to `err_cap` and the rest drained and dropped.
+    Found by the 2026-12-04 self-audit.
     """
+    import selectors
+    label = ' '.join(cmd[cmd.index('-C') + 2:] if '-C' in cmd else cmd[1:])
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         start_new_session=True)
-    chunks, size, truncated = [], 0, False
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    chunks, size, truncated, timed_out, err = [], 0, False, False, b""
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
     try:
-        while True:
-            chunk = p.stdout.read(65_536)
-            if not chunk:
+        sel.register(p.stdout, selectors.EVENT_READ, "out")
+        sel.register(p.stderr, selectors.EVENT_READ, "err")
+        while sel.get_map() and not truncated:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
                 break
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > cap:
-                truncated = True
-                _kill_group(p)
-                break
-        p.stdout.close()
-        err = p.stderr.read()
-        p.wait()
+            for key, _ in sel.select(left):
+                data = os.read(key.fd, 65_536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                elif key.data == "out":
+                    chunks.append(data)
+                    size += len(data)
+                    if size > cap:
+                        truncated = True
+                        break
+                elif len(err) < err_cap:
+                    err += data[:err_cap - len(err)]
+        if not (truncated or timed_out):
+            try:
+                p.wait(timeout=max(0.05, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
     finally:
+        # Every way out -- the cap, the deadline, an exception, Ctrl-C -- leaves no writer
+        # behind and no zombie.
+        sel.close()
+        if p.poll() is None:
+            _kill_and_reap(p)
+        p.stdout.close()
         p.stderr.close()
+    if timed_out:
+        die(f"{label} did not finish within {timeout}s", 7)
     if p.returncode != 0 and not truncated:
-        die(f"{' '.join(cmd[cmd.index('-C') + 2:] if '-C' in cmd else cmd[1:])} failed: "
-            f"{err.decode('utf-8', 'replace').strip()[:300]}", 7)
+        die(f"{label} failed: {err.decode('utf-8', 'replace').strip()[:300]}", 7)
     return b"".join(chunks).decode("utf-8", "replace"), truncated
 
 
+# Project-settings keys that run a command, set the environment, redirect credentials or the
+# model endpoint, turn on MCP servers or plugins, or widen file access -- the "Any file" rows
+# of the Claude Code settings reference (code.claude.com/docs/en/settings-reference, read
+# 2026-12-04). Dotted names are nested keys.
+CLAUDE_HAZARD_KEYS = (
+    "hooks", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
+    "otelHeadersHelper", "fileSuggestion", "statusLine", "env", "modelOverrides",
+    "enableAllProjectMcpServers", "enabledMcpjsonServers", "enabledPlugins",
+    "extraKnownMarketplaces", "permissions.additionalDirectories",
+    "sandbox.filesystem.allowWrite", "sandbox.filesystem.allowRead",
+    "sandbox.allowUnsandboxedCommands")
+
+
 def repo_claude_hazards(repo):
-    """Files in the reviewed tree that `claude -p` loads and acts on: settings with hooks,
-    and project MCP servers."""
+    """Files in the reviewed tree that `claude -p` loads and acts on: settings carrying a
+    CLAUDE_HAZARD_KEYS key, and project MCP servers.
+
+    Settings are PARSED. A substring test for '"hooks"' missed the JSON-escaped key
+    "\\u0068ooks", which json.loads -- and claude -- decode to `hooks` (self-audit
+    2026-12-04). Unreadable or unparseable counts as a hazard: fail closed.
+    """
     out = []
     for p in sorted((pathlib.Path(repo) / ".claude").glob("settings*.json")):
-        if p.is_file() and '"hooks"' in p.read_text(errors="replace"):
-            out.append(f"{p} declares hooks")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            out.append(f"{p} could not be read as JSON ({type(e).__name__}), so what it "
+                       f"declares is unknown")
+            continue
+        if not isinstance(cfg, dict):
+            out.append(f"{p} is not a JSON object, so what it declares is unknown")
+            continue
+        found = []
+        for key in CLAUDE_HAZARD_KEYS:
+            node = cfg
+            for part in key.split("."):
+                node = node.get(part) if isinstance(node, dict) else None
+            if node is not None:
+                found.append(key)
+        if found:
+            out.append(f"{p} declares {', '.join(found)}")
     mcp = pathlib.Path(repo) / ".mcp.json"
     if mcp.is_file():
         out.append(f"{mcp} declares MCP servers")
     return out
 
 
-def collect_diff(repo):
+# Untracked files whose NAME says "secret". `--diff` embeds untracked files verbatim, so an
+# un-ignored `.env` went to every remote judge. This is a name heuristic and nothing more:
+# a key in `notes.txt` still goes, and a tracked secret's diff is never filtered.
+SECRET_NAME_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
+                        "*.p12", "*.pfx", ".npmrc", ".pypirc", ".netrc", "credentials",
+                        "credentials.*", "secrets.*", "*.kdbx")
+
+
+def looks_secret(path):
+    name = pathlib.PurePath(path).name.lower()
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_NAME_PATTERNS)
+
+
+def collect_diff(repo, include_secrets=False):
     def git(*a):
         r = subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True)
         if r.returncode != 0:
@@ -2117,11 +2695,17 @@ def collect_diff(repo):
     if not _inside:
         die(f"--diff needs a git repository, and {repo} is not one", 7)
     # `git diff HEAD` fails outright before the first commit, so --diff could not
-    # review a brand-new repository at all. Staged-vs-empty-tree works either way.
+    # review a brand-new repository at all. The fallback was `git diff --cached`, which
+    # compares the INDEX: a staged file edited again after `git add` was reviewed as it was
+    # staged, and the unstaged edit went to nobody. Diff the WORKING TREE against the empty
+    # tree instead -- the unborn-repo analogue of `git diff HEAD`. Its id comes from git
+    # itself, so a SHA-256 repository gets the SHA-256 empty tree.
     has_head = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "HEAD"],
                               capture_output=True).returncode == 0
-    diff, too_big = read_capped(["git", "-C", repo, "diff"] + (["HEAD"] if has_head else ["--cached"]),
-                                DIFF_MAX_CHARS)
+    base = "HEAD" if has_head else git("hash-object", "-t", "tree", os.devnull).strip()
+    if not base:
+        die("--diff could not name the empty tree (`git hash-object -t tree` printed nothing)", 7)
+    diff, too_big = read_capped(["git", "-C", repo, "diff", base], DIFF_MAX_CHARS)
     if too_big:
         # CLI transports spill an oversized prompt to a file; the HTTP ones (ollama, the
         # vision judges) would send the whole thing. A multi-megabyte lockfile diff is not
@@ -2144,7 +2728,7 @@ def collect_diff(repo):
         # filenames meant a brand-new file -- the likeliest place for a fresh defect --
         # was reviewed by nobody while the panel looked complete.
         out += ["", "Untracked files (new, not yet in git):"]
-        shown, budget = 0, 200_000
+        shown, budget, withheld = 0, 200_000, []
         for f in files:
             if shown >= 40 or budget <= 0:
                 out += ["", f"... and {len(files) - shown} more untracked files not shown"]
@@ -2166,6 +2750,13 @@ def collect_diff(repo):
                 out += ["", f"--- {f} (symlink out of the repository — NOT read) ---"]
                 shown += 1
                 continue
+            # Both names: an innocuous link to an in-repo `.env` is the same secret.
+            if not include_secrets and (looks_secret(f) or looks_secret(src.resolve())):
+                out += ["", f"--- {f} (name looks like a secret file — contents WITHHELD; "
+                            f"--diff-include-secrets sends them) ---"]
+                withheld.append(f)
+                shown += 1
+                continue
             try:
                 # Read at most the cap. The previous version read the WHOLE file and
                 # truncated afterwards, so one stray multi-GB untracked file would be
@@ -2181,6 +2772,10 @@ def collect_diff(repo):
             budget -= len(data)
             shown += 1
             out += ["", f"--- {f} ---", "```", data.rstrip(), "```"]
+        if withheld:
+            sys.stderr.write(f"llm-panel: --diff withheld the contents of {len(withheld)} "
+                             f"untracked file(s) named like secrets ({', '.join(withheld)}); "
+                             f"--diff-include-secrets sends them\n")
     return "\n".join(out)
 
 
@@ -2309,30 +2904,84 @@ def cost_note(meta):
     return ", ".join(bits)
 
 
-def _write_interrupted(rundir, judges, results, a, stamp, repo):
-    """A Ctrl-C panel still leaves a readable run: what landed, and who never answered."""
+def _write_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
+                       rebuts=None, letters=None):
+    """A Ctrl-C panel still leaves a readable run: what landed, and who never answered.
+
+    `phase` is where the interrupt landed. Past round one every round-one answer is kept,
+    plus each rebuttal that finished (`rebuts`, lettered by `letters`)."""
     for j in judges:
         if j not in results:
             results[j] = result(j, "harness",
                                 "interrupted (Ctrl-C) before this judge answered", 0.0)
-    lines = [f"# Panel — {now()}", "",
-             "**INTERRUPTED** — round one was cut short. Judges marked `harness` below "
-             "never answered; the panel is not a panel.", "",
+    rebuts, letters = rebuts or {}, letters or {}
+    head = ("**INTERRUPTED** — round one was cut short. Judges marked `harness` below "
+            "never answered; the panel is not a panel." if phase == "round 1" else
+            f"**INTERRUPTED** during the {phase}. Round one is complete below"
+            + (f"; {len(rebuts)} rebuttal(s) had landed and are kept"
+               if a.rebut else "") + "; nothing later ran.")
+    lines = [f"# Panel — {now()}", "", head, "",
              f"Judges: {', '.join(judges)}", ""]
     lines += summary_table(judges, results) + ["", "## Question", "", a.prompt, ""]
     for j in judges:
         r = results[j]
         if r["status"] == "ok":
             lines += [f"\n---\n\n## {j}  (`{ROSTER[j][1]}`) — {r['secs']}s", "", r["text"], ""]
-    (rundir / "panel.md").write_text("\n".join(lines))
+    if rebuts:
+        lines += ["\n---\n", "## Rebuttal round (interrupted)", ""]
+        for j, r in rebuts.items():
+            lines += [f"\n### {j} (Reviewer {letters.get(j, '?')}) responds — "
+                      f"{r['status']}, {r['secs']}s", "", r["text"] or "", ""]
+    (rundir / "panel.md").write_text(terminal_safe("\n".join(lines)))
     (rundir / "run.json").write_text(json.dumps({
         "stamp": stamp, "when": now(), "repo": repo, "thread": a.thread,
         "effort": a.effort, "rebut": bool(a.rebut), "synthesize": a.synthesize,
         "images": [str(pathlib.Path(i).resolve()) for i in (a.image or [])],
-        "letters": {}, "prompt": a.prompt, "interrupted": True,
+        "letters": {L: j for j, L in letters.items()}, "prompt": a.prompt,
+        "interrupted": True, "interrupted_phase": phase,
         "judges": [_judge_record(j, results[j], rundir) for j in judges],
-        "phases": {"rebuttal": None, "synthesis": None},
+        "phases": {"rebuttal": ({j: _phase_record(r) for j, r in rebuts.items()}
+                                if rebuts else None),
+                   "synthesis": None},
     }, indent=1))
+
+
+def _exit_now(code):
+    """Run the atexit cleanups, then exit WITHOUT joining worker threads.
+
+    A judge thread blocked in an HTTP read (ollama, the vision transport) cannot be killed
+    the way a child process group can, and the interpreter joins every executor thread
+    before it exits: one ollama judge that never answered held a Ctrl-C'd run open for 27 s
+    of a 30 s --timeout AFTER the report was written (900 s by default). Once the report
+    is on disk nothing those threads could still do is wanted. Found by the 2026-12-04
+    self-audit."""
+    atexit._run_exitfuncs()            # material cleanup, kill_children, ephemeral state
+    for _f in (sys.stdout, sys.stderr):
+        try:
+            _f.flush()
+        except (OSError, ValueError):  # a closed or broken pipe: nothing left to tell
+            pass
+    os._exit(code)
+
+
+def _exit_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
+                      rebuts=None, letters=None):
+    """THE interrupt path, for every phase: kill the judges, write what landed, exit 130.
+
+    Only round one had one. A Ctrl-C in the rebuttal round sat in the `with` executor's
+    __exit__ for the full --timeout and wrote nothing; in synthesis it wrote nothing and
+    left the synthesizer running. Found by the 2026-12-04 self-audit."""
+    for _s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_s, signal.SIG_IGN)        # a second Ctrl-C must not cut the write
+    kill_children()
+    _write_interrupted(rundir, judges, results, a, stamp, repo, phase, rebuts, letters)
+    kept = sum(1 for r in results.values() if r["status"] == "ok")
+    sys.stderr.write(f"\nllm-panel: interrupted"
+                     + (f" during the {phase}" if phase != "round 1" else "")
+                     + f" -- {kept} of {len(judges)} answers"
+                     + (f" and {len(rebuts)} rebuttal(s)" if rebuts else "")
+                     + f" kept in {rundir}\n")
+    _exit_now(130)
 
 
 def summary_table(judges, results):
@@ -2502,6 +3151,17 @@ READ_ONLY_TOOLS = frozenset({"read", "grep", "glob", "list", "ls", "todoread"})
 MUTATING_TOOLS = ("write", "edit", "patch", "bash")      # kept: still used in the message
 
 
+def _perm_actions(rule):
+    """Every action a `permission` entry can resolve to, or None for a shape we cannot read.
+    opencode takes a bare action ("deny") or a per-pattern map ({"*": "deny", "git *":
+    "allow"}) for each capability (live schema PermissionRuleConfig, 2026-12-04)."""
+    if isinstance(rule, str):
+        return [rule.lower()]
+    if isinstance(rule, dict) and rule and all(isinstance(v, str) for v in rule.values()):
+        return [v.lower() for v in rule.values()]
+    return None
+
+
 def _agent_writable_from(cfg, agent):
     """None = this config says nothing about `agent`; True/False = its verdict."""
     # The repo under review supplies one of these files, so its SHAPE is attacker-controlled.
@@ -2509,6 +3169,14 @@ def _agent_writable_from(cfg, agent):
     # down with a traceback. A config we cannot read is not a clearance -- it is unknown.
     if not isinstance(cfg, dict):
         return None
+    # opencode 1.18.31 also defines agents from the V2 `agents` map (measured: its `system`
+    # became the agent's prompt) and the deprecated `mode` map. Neither can carry a V1
+    # `permission` (V2 `permissions` makes 1.18 reject the whole config), so neither can
+    # be read as a grant: an entry for our agent there is not something this guard clears.
+    for alias in ("agents", "mode"):
+        other = cfg.get(alias)
+        if isinstance(other, dict) and agent in other:
+            return True
     agents = cfg.get("agent")
     if not isinstance(agents, dict):
         return None
@@ -2520,20 +3188,49 @@ def _agent_writable_from(cfg, agent):
     # `mode: subagent` is a WRITE PATH, whatever the tools say: `opencode run --agent X`
     # refuses a subagent and silently falls back to `build`, which has write tools. This
     # exact configuration caused the 2026-08-20 incident, and a tools-only guard clears it.
+    # A disabled agent is the same fallback by another name, and V2 `permissions` is a
+    # grant this guard cannot read.
     if str(spec.get("mode", "primary")).lower() != "primary":
+        return True
+    if spec.get("disable") or spec.get("disabled") or "permissions" in spec:
         return True
     # `permission` is what modern opencode agents declare, and `tools` is deprecated. A
     # permission map that denies by default and allows only read-only verbs is safe, and the
     # tools-only guard refused it -- exiting 9 on a correct config. Found by codex, audit 5.
+    # EVERY LEAF is read now. The check used to stringify each value and compare it to
+    # "allow", so `{"*": "deny", "read": "allow", "bash": {"*": "allow"}}` -- a per-pattern
+    # map, which opencode accepts and honours (`opencode debug agent` resolved `edit:
+    # {"*": "allow"}` to write and edit ENABLED) -- read as "{'*': 'allow'}" != "allow" and
+    # cleared (2026-12-04 self-audit, A2). And a flat `bash: allow` with no "*" key was not
+    # read at all: opencode applies `permission` AFTER `tools`, so it overrides
+    # `tools.bash: false`. A non-read-only capability is cleared only when every action it
+    # can resolve to is "deny"; "ask" is not deny (a judge has no one to ask, and the gate
+    # must not depend on what opencode does then), and neither is a shape we cannot read.
     perm = spec.get("permission")
-    if isinstance(perm, dict):
-        low_p = {str(k).lower(): str(v).lower() for k, v in perm.items()}
-        if low_p.get("*") in ("deny", "false"):
-            return any(v == "allow" and k not in READ_ONLY_TOOLS and k != "*"
-                       for k, v in low_p.items())
+    wildcard_deny = False
+    if isinstance(perm, str):
+        if perm.lower() != "deny":
+            return True
+        wildcard_deny = True
+    elif isinstance(perm, dict):
+        for k, rule in perm.items():
+            key = str(k).lower()
+            if key in READ_ONLY_TOOLS:
+                continue
+            acts = _perm_actions(rule)
+            if acts is None or any(a != "deny" for a in acts):
+                return True
+            if key == "*":
+                wildcard_deny = True
+    elif perm is not None:
+        return True
+    # `tools` is evaluated whatever `permission` says. It used to be skipped whenever
+    # permission denied "*", so `tools: {"bash": true}` beside it was never looked at.
     tools = spec.get("tools")
     if tools is None:
-        return True          # no grant declared: opencode enables its defaults, which write
+        # no grant declared: opencode enables its defaults, which write -- unless every
+        # capability is already denied by `permission: {"*": "deny"}`
+        return not wildcard_deny
     if isinstance(tools, (list, tuple, set)):
         # The array form crashed the guard outright with AttributeError ('list' object has
         # no attribute 'get') rather than answering. Raised by codex and or-deepseek.
@@ -2547,11 +3244,12 @@ def _agent_writable_from(cfg, agent):
     # naming nothing but read-only tools -- and the allow-list cleared it. The earlier
     # `tools.get(t, True)` form had this right and I regressed it while fixing the open set.
     # Found by codex~2 2026-08-22. Both properties now hold:
-    #   (a) every known mutating tool is EXPLICITLY disabled -- absence is not denial;
+    #   (a) every known mutating tool is EXPLICITLY disabled -- absence is not denial --
+    #       unless `permission` already denies "*";
     #   (b) nothing outside the read-only set is enabled -- the open-set guard.
-    if any(low.get(t, True) for t in MUTATING_TOOLS):
+    if any(v and k not in READ_ONLY_TOOLS for k, v in low.items()):
         return True
-    return any(v and k not in READ_ONLY_TOOLS for k, v in low.items())
+    return not wildcard_deny and any(low.get(t, True) for t in MUTATING_TOOLS)
 
 
 def repo_fingerprint(repo):
@@ -2575,7 +3273,10 @@ def repo_fingerprint(repo):
     root = pathlib.Path(repo)
     skip = {".git", "node_modules", "__pycache__", MATERIAL_DIRNAME, ".venv"}
     for p in root.rglob("*"):
-        if any(part in skip for part in p.parts):
+        # RELATIVE parts: matching the absolute path skipped EVERYTHING in a repo that
+        # lives under any `.venv`/`node_modules` directory, so the fingerprint was empty
+        # before and after and a judge's write could never be reported.
+        if any(part in skip for part in p.relative_to(root).parts):
             continue
         try:
             if p.is_file() and not p.is_symlink():
@@ -2603,22 +3304,27 @@ def agent_can_write(agent, repo=None):
     repository could previously ship an `opencode.json` re-enabling write for our agent and
     this guard, reading only ~/.config/opencode, would still report False. Either config
     saying "writable" makes it writable: for a safety predicate the permissive answer wins.
+
+    EVERY file opencode merges is read, not one per directory: the global config.json,
+    opencode.json and opencode.jsonc all load, and so do both project files in every
+    directory of opencode_config_dirs (all measured on 1.18.31). This used to stop at the
+    first file per root and at `repo` itself, so a sibling opencode.json, or a parent
+    directory's config when reviewing a subdirectory, went unread.
     """
     verdicts = []
-    roots = [CONFIG_DIR] + ([pathlib.Path(repo)] if repo else [])
-    for root in roots:
-        for fn in ("opencode.jsonc", "opencode.json"):
-            path = root / fn
-            if not path.is_file():
-                continue
-            try:
-                cfg = _jsonc_loads(path.read_text())    # comments and trailing commas, see there
-            except (OSError, ValueError):
-                return None
-            v = _agent_writable_from(cfg, agent)
-            if v is not None:
-                verdicts.append(v)
-            break                     # .jsonc wins over .json within one root
+    paths = [CONFIG_DIR / fn for fn in ("config.json", "opencode.json", "opencode.jsonc")]
+    for root in (opencode_config_dirs(repo) if repo else []):
+        paths += [root / "opencode.jsonc", root / "opencode.json"]
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            cfg = _jsonc_loads(path.read_text())    # comments and trailing commas, see there
+        except (OSError, ValueError):
+            return None
+        v = _agent_writable_from(cfg, agent)
+        if v is not None:
+            verdicts.append(v)
     if not verdicts:
         return None
     return any(verdicts)
@@ -2898,7 +3604,11 @@ def main():
     ap.add_argument("prompt", nargs="?", help="the question; `-` or no argument reads stdin")
     ap.add_argument("-f", "--file", help="read the prompt from this file (`-` for stdin)")
     ap.add_argument("--diff", action="store_true",
-                    help="append the working tree's uncommitted diff and untracked files")
+                    help="append the working tree's uncommitted diff and untracked files "
+                         "(untracked files NAMED like secrets -- .env, *.pem, id_rsa ... -- are "
+                         "listed, their contents withheld)")
+    ap.add_argument("--diff-include-secrets", action="store_true",
+                    help="with --diff, send the contents of secret-named untracked files too")
     # default=None, not the roster string: the code needs to distinguish "user said
     # nothing" from "user chose these". Sniffing sys.argv for "--judges" missed the
     # equals form (--judges=codex), so --check silently re-expanded the roster AFTER
@@ -2908,7 +3618,8 @@ def main():
     ap.add_argument("--help-config", action="store_true",
                     help="print the roster config path and schema, then exit")
     ap.add_argument("--check", action="store_true",
-                    help="ping every selected judge and report what actually happened")
+                    help="ping the --judges named, or with no --judges EVERY roster judge "
+                         "(not just the default panel), and report what actually happened")
     ap.add_argument("--usage", action="store_true",
                     help="show the ChatGPT plan's 5-hour and weekly windows and banked resets")
     ap.add_argument("--reset-usage", action="store_true",
@@ -3014,9 +3725,11 @@ def main():
                          f"where judges could read earlier answers; using {STATE}\n")
     # Panel output lives OUTSIDE the reviewed repo. It used to be written to
     # <repo>/.panel, which judges can read: opencode judges have read/grep/glob
-    # over their cwd and the codex judge gets a read-only sandbox rooted at the
-    # same tree. Round 1 was safe only by accident (per-judge files are written
-    # after every judge returns), but the rebuttal round, turn 2 of a --thread,
+    # over their cwd and every judge's sandbox lets it read the tree it reviews.
+    # (codex's legacy `-s read-only`, used until 2026-12-04, let it read ANY file, so
+    # it was never "rooted at the same tree".) Round 1 was safe only by accident
+    # (per-judge files are written after every judge returns), but the rebuttal
+    # round, turn 2 of a --thread,
     # and every later panel in that repo all ran with earlier answers sitting on
     # disk -- so "judges never see each other's answers" was defeated through the
     # filesystem rather than the prompt.
@@ -3041,6 +3754,11 @@ def main():
         print("null deletes a shipped judge.  'default' replaces the panel run when")
         print("--judges is absent.  A malformed config is fatal and names the bad key:")
         print("falling back to the built-in roster would run a panel you did not ask for.")
+        print("\nJudge environment: a judge CLI sees only PATH, HOME, locale, proxy and CA")
+        print("variables, its own config dir, and its own credential (an opencode judge: its")
+        print("model's provider key). Name any other variables a judge needs, comma-")
+        print("separated, in $LLM_PANEL_PASS_ENV. OPENCODE_CONFIG* and OPENCODE_PERMISSION")
+        print("are never passed: they would replace the config the trust gate checked.")
         return
 
     if a.list:
@@ -3085,7 +3803,9 @@ def main():
         last = sorted(outdir.glob("*/panel.md")) if outdir.exists() else []
         if not last:
             die(f"no panel run found under {outdir}")  # runs are kept outside the repo
-        sys.stdout.write(last[-1].read_text()); return
+        # terminal_safe HERE, not only when written: a panel.md from an older version (or
+        # an interrupted one) can hold a reviewed file's escape sequences verbatim.
+        sys.stdout.write(terminal_safe(last[-1].read_text())); return
 
     if a.runs:
         # Every run already persisted its prompt, each judge's prompt, each judge's
@@ -3115,6 +3835,8 @@ def main():
                 q = ""
                 if (rd / "prompt.md").is_file():
                     q = " ".join((rd / "prompt.md").read_text().split())[:70]
+                # Same boundary as --show: the prompt and old reports are untrusted text.
+                when, answered, q = (terminal_safe(x) for x in (when, answered, q))
                 rows.append((rd, when, judges_ran, answered, q,
                              root.name if a.all_repos else ""))
         if not rows:
@@ -3236,8 +3958,10 @@ def main():
     if not a.prompt or not a.prompt.strip():
         die("no prompt given (--list shows judges, --check pings them, --show reprints)")
     a.prompt = clean_prompt(a.prompt)
+    if a.diff_include_secrets and not a.diff:
+        die("--diff-include-secrets only means something with --diff", 2)
     if a.diff:
-        a.prompt = a.prompt.rstrip() + "\n\n" + collect_diff(repo)
+        a.prompt = a.prompt.rstrip() + "\n\n" + collect_diff(repo, a.diff_include_secrets)
 
     # A missing binary is ONE judge's problem. Dying here meant an absent opencode
     # cancelled the whole panel before Codex was ever asked -- and ollama judges
@@ -3267,7 +3991,8 @@ def main():
                          f"report a transport failure; the other judges still run\n")
 
     # Snapshot the tree BEFORE any judge runs. The config guard above is advisory -- it
-    # cannot see `OPENCODE_CONFIG_CONTENT`, tool defaults for names it does not enumerate,
+    # cannot see tool defaults for names it does not enumerate (OPENCODE_CONFIG_CONTENT and
+    # its siblings no longer reach a judge: scrubbed_env drops them),
     # or a `permission` schema it does not model -- so this is what actually observes
     # whether a judge modified the repository it was reviewing.
     # `None` means NOT TAKEN; `{}` means an EMPTY TREE. The first version used `{}` for both
@@ -3285,7 +4010,7 @@ def main():
     try:
         rundir.mkdir(parents=True, exist_ok=True)
         os.chmod(rundir, 0o700)           # the prompt and every review live here
-        (rundir / "prompt.md").write_text(a.prompt)
+        (rundir / "prompt.md").write_text(terminal_safe(a.prompt))
     except OSError as e:
         die(f"cannot write the run directory {rundir}: {e.strerror or e}. Point "
             f"XDG_CACHE_HOME at somewhere writable.")
@@ -3328,10 +4053,7 @@ def main():
         sessions = {j: tdir / f"{j}.session" for j in judges}
         # Each transport is asked the question ITS OWN loader answers, so the banner cannot
         # claim memory a judge will not actually have.
-        resuming = [j for j in judges
-                    if (codex_session_id(sessions[j], repo) if ROSTER[j][0] == "codex"
-                        else ollama_context(sessions[j]) if ROSTER[j][0] == "ollama"
-                        else read_session(sessions[j]))]
+        resuming = [j for j in judges if carries_memory(ROSTER[j][0], sessions[j], repo)]
         # `--thread` promises every judge resumes its own session. The vision transport
         # never reads or writes session_file at all (0 references in its 80-line branch), so
         # two `--thread design` calls to vis-gpt are unrelated fresh completions. Saying so
@@ -3348,7 +4070,7 @@ def main():
                          f"fresh{': ' + ', '.join(resuming) if resuming else ''}\n")
         with open(os.open(tdir / f"turn-{turn:03d}.md", os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
                           0o600), "w", encoding="utf-8") as fh:
-            fh.write(a.prompt)
+            fh.write(terminal_safe(a.prompt))
 
     sys.stderr.write(f"llm-panel: asking {len(judges)} judges in parallel "
                      f"({', '.join(judges)}) — this takes as long as the slowest one\n")
@@ -3361,9 +4083,13 @@ def main():
     for _j in judges:
         _rec = _known.get(_j)
         if _rec:
-            sys.stderr.write(f"llm-panel: NOTE {_j} hit a usage limit at {_rec.get('at')}"
+            # The provider's own words, not a claim about them: an entry is only a
+            # record that the provider said something limit-shaped (see result()).
+            _said = " ".join(str(_rec.get("message") or "").split())
+            sys.stderr.write(f"llm-panel: NOTE {_j} reported a limit at {_rec.get('at')}"
                              + (f" (provider said it resets {_rec['reset_hint']})"
                                 if _rec.get("reset_hint") else "")
+                             + (f": {_said[:160]!r}" if _said else "")
                              + " — trying anyway\n")
     results = {}
     # Not a `with` block: its __exit__ waits for every running judge, so a Ctrl-C during
@@ -3409,17 +4135,12 @@ def main():
                     emit(rundir, j, a.prompt, r, a.live)
                 except Exception:              # noqa: BLE001 -- keeping what landed
                     pass
-        _write_interrupted(rundir, judges, results, a, stamp, repo)
-        sys.stderr.write(f"\nllm-panel: interrupted -- {sum(1 for r in results.values() if r['status'] == 'ok')} "
-                         f"of {len(judges)} answers kept in {rundir}\n")
-        sys.exit(130)
+        _exit_interrupted(rundir, judges, results, a, stamp, repo)
     ex.shutdown(wait=True)
 
     hdr = f"# Panel — {now()}"
     if a.thread:
-        alive = [j for j in judges if (codex_session_id(sessions[j], repo)
-                                       if ROSTER[j][0] == "codex"
-                                       else read_session(sessions[j]))]
+        alive = [j for j in judges if carries_memory(ROSTER[j][0], sessions[j], repo)]
         hdr += f"\n\n**Thread `{a.thread}`** — judges carrying memory of earlier turns: " \
                + (", ".join(alive) if alive else "none yet (first turn)")
     lines = [hdr, "", f"Judges: {', '.join(judges)}", ""]
@@ -3467,9 +4188,14 @@ def main():
         # judge shifted every later letter and a renderer attributed each `B<n>` to the
         # WRONG judge -- silently, with both maps internally consistent. Raised by codex
         # and opus. Two constructions of one fact is the defect; returning it is the fix.
-        rlines, rebut_results, rebut_letters = run_rebuttals(
-            judges, results, a.prompt, repo, a.timeout,
-            a.agent, rundir, sys.stderr.write, a.live, a.effort, a.image)
+        _landed = {}
+        try:
+            rlines, rebut_results, rebut_letters = run_rebuttals(
+                judges, results, a.prompt, repo, a.timeout,
+                a.agent, rundir, sys.stderr.write, a.live, a.effort, a.image, _landed)
+        except KeyboardInterrupt:
+            _exit_interrupted(rundir, judges, results, a, stamp, repo, "rebuttal round",
+                              dict(_landed.get("rebuts") or {}), _landed.get("letters"))
         lines += rlines
 
     synth_result = None
@@ -3489,8 +4215,12 @@ def main():
             # cannot receive images" for a judge that never needed to see one.
             # NOT shared: `sp` names every judge and quotes its review in full. If it is
             # too large for a CLI synthesizer the run says so; it does not leak.
-            s = ask(a.synthesize, sp, repo, a.timeout, a.agent, None, a.keep_alive,
-                    1, None, a.effort, None, None, None, False)
+            try:
+                s = ask(a.synthesize, sp, repo, a.timeout, a.agent, None, a.keep_alive,
+                        1, None, a.effort, None, None, None, False)
+            except KeyboardInterrupt:
+                _exit_interrupted(rundir, judges, results, a, stamp, repo, "synthesis",
+                                  rebut_results, rebut_letters)
             synth_result = s          # its spend counts too; it was never accumulated
             lines += [f"\n---\n\n## Synthesis (by `{a.synthesize}`)", "",
                       s["text"] if s["status"] == "ok"
@@ -3565,12 +4295,14 @@ def main():
                   f"judgment by those models. Re-run them before concluding anything."]
     lines[cost_at:cost_at] = costlines
 
-    doc = "\n".join(lines)
-    (rundir / "panel.md").write_text(doc)
+    # Every route out of here -- panel.md, stdout, --save-here -- carries the question, which
+    # with --diff is the reviewed repo's bytes. See terminal_safe.
+    doc = terminal_safe("\n".join(lines))
+    saved = save_report(rundir / "panel.md", doc)
     # Machine-readable sibling of panel.md. Anything that wants to RENDER a run should read
     # this rather than re-parse the prose: status, cost and timing are already structured
     # here, and a reporter scraping markdown goes stale the moment the wording changes.
-    (rundir / "run.json").write_text(json.dumps({
+    saved &= save_report(rundir / "run.json", json.dumps({
         "stamp": stamp, "when": now(), "repo": repo, "thread": a.thread,
         "effort": a.effort, "rebut": bool(a.rebut), "synthesize": a.synthesize,
         "images": [str(pathlib.Path(i).resolve()) for i in (a.image or [])],
@@ -3616,18 +4348,20 @@ def main():
             for _label, _fs in (("added", _added), ("removed", _removed),
                                 ("modified", _modified)):
                 for _f in _fs[:10]:
-                    sys.stderr.write(f"!!   {_label}: {_f}\n")
+                    sys.stderr.write(f"!!   {_label}: {terminal_safe(_f)}\n")
                 if len(_fs) > 10:
                     sys.stderr.write(f"!!   ... and {len(_fs) - 10} more {_label}\n")
 
     print(doc)
-    sys.stderr.write(f"\n[panel written to {rundir}]\n")
+    sys.stderr.write(f"\n[panel written to {rundir}]\n" if saved else
+                     f"\n[panel NOT fully saved in {rundir} -- see the warnings above; "
+                     f"the report printed above is the only complete copy]\n")
     if a.save_here:
         # Written only AFTER judging, and off by default: anything left inside the
         # repo is readable by the NEXT panel's judges.
-        dest = pathlib.Path(repo) / f"panel-{stamp}.md"
-        dest.write_text(doc)
-        sys.stderr.write(f"[copy saved in the repo at {dest} — future judges can read it]\n")
+        dest = save_in_repo(pathlib.Path(repo), f"panel-{stamp}", doc)
+        if dest:
+            sys.stderr.write(f"[copy saved in the repo at {dest} — future judges can read it]\n")
 
     # FAIL LOUD ON A DEGRADED BENCH. A 5-judge panel once came back with three judges at
     # `harness (0.0s)` -- no request ever left the machine, the key was simply absent from
@@ -3659,8 +4393,20 @@ def main():
                 sys.stderr.write(f"!!   {exe:<9} {INSTALL_HINT.get(exe, 'not on PATH')}\n")
             sys.stderr.write("!! Or run `llm-panel --help-config` to point the roster at "
                              "judges you already have.\n")
-        sys.stderr.write("!! Exit 4. The report above is real but INCOMPLETE.\n")
-        sys.exit(4)
+        if answered:
+            sys.stderr.write("!! Exit 4. The report above is real but INCOMPLETE.\n")
+            sys.exit(4)
+    # NO ANSWER AT ALL is its own outcome. Only `harness` failed the run, so a panel where
+    # every judge was unavailable, refused or stopped partway exited 0 -- documented as
+    # "every judge answered" -- and the GitHub Action posted it as a review. It wins over
+    # 4: when nothing answered, the missing families are the whole panel. Found by the
+    # 2026-12-04 self-audit.
+    if not answered:
+        sys.stderr.write(
+            f"\n!! NO ANSWERS: none of the {len(judges)} judges produced a review ("
+            + ", ".join(f"{j}: {results[j]['status']}" for j in judges) + ").\n"
+            "!! The report above says why for each. Exit 5.\n")
+        sys.exit(5)
 
 
 if __name__ == "__main__":

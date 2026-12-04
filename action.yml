@@ -32,7 +32,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: llm-panel's exit code (0 every judge answered, 4 degraded, 9 refused the tree).
+    description: llm-panel's exit code (0 answered, 4 degraded, 5 no judge answered, 9 refused the tree).
     value: ${{ steps.panel.outputs.exit-code }}
 
 runs:
@@ -108,15 +108,22 @@ runs:
         OUT="$RUNNER_TEMP/panel.md"
         # Exit 4 (a judge never ran) still produced a panel worth posting; 9 means the
         # tree under review carries opencode or claude configuration the judges would
-        # run, and that is a refusal worth failing the job on.
+        # run, and that is a refusal worth failing the job on. 5 means no judge answered:
+        # an empty panel is not a review, so fail rather than post it.
+        # `shell: bash` runs `bash -e`, and `set -uo pipefail` does not undo the -e: a bare
+        # `rc=$?` after the call was never reached on a nonzero exit, so 4 failed the job
+        # and was never posted (first seen on PR #7). Capture the code with `||`.
+        rc=0
         llm-panel -f "${{ steps.prompt.outputs.prompt }}" \
           --judges "${{ inputs.judges }}" --timeout "${{ inputs.timeout }}" \
-          --cwd "$GITHUB_WORKSPACE" ${{ inputs.extra-args }} > "$OUT"
-        rc=$?
+          --cwd "$GITHUB_WORKSPACE" ${{ inputs.extra-args }} > "$OUT" || rc=$?
         echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
         echo "panel=$OUT" >> "$GITHUB_OUTPUT"
         case "$rc" in
           0|4) exit 0 ;;
+          5) cat "$OUT"
+             echo "::error title=llm-panel::no judge produced an answer (exit 5); nothing was posted. The panel above says why for each judge."
+             exit 5 ;;
           *) cat "$OUT"; exit "$rc" ;;
         esac
 
