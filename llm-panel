@@ -60,11 +60,13 @@ try:
     import fcntl                      # POSIX only; main() says so on Windows instead of a traceback
 except ImportError:                   # pragma: no cover
     fcntl = None
+import fnmatch
 import hashlib
 import random
 import secrets
 import signal
 import threading
+import traceback
 import urllib.error, urllib.request
 
 __version__ = "0.1.9"
@@ -332,6 +334,13 @@ def load_credentials(wanted, files=None, env=None):
             text = pathlib.Path(f).read_text(encoding="utf-8")
         except OSError:
             continue                       # absent or unreadable is normal, not an error
+        except UnicodeDecodeError as e:
+            # Only OSError was caught, and this runs at IMPORT: one non-UTF-8 byte in a
+            # credential file raised here and broke every command, `--help` included.
+            # Present-but-garbled is not "absent" -- say which file, never its contents.
+            sys.stderr.write(f"llm-panel: WARNING credential file {f} is not UTF-8 text "
+                             f"(byte {e.start}); no keys were read from it\n")
+            continue
         for line in text.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
@@ -656,6 +665,10 @@ def codex_session_id(session_file, repo):
         rec = json.loads(mark)
     except ValueError:
         return None                      # bare id (old format or hand-edited)
+    # A numeric bare id (`12345`) parses as JSON too -- an int, and `.get` on it crashed the
+    # whole run from the banner. Anything that is not our record is no session.
+    if not isinstance(rec, dict):
+        return None
     if rec.get("sandbox") == "read-only" and rec.get("cwd") == repo and rec.get("id"):
         return rec["id"]
     return None
@@ -744,6 +757,20 @@ def ollama_context(session_file):
     except (OSError, ValueError):
         return None
     return ctx if isinstance(ctx, list) and ctx else None
+
+
+def carries_memory(kind, session_file, repo):
+    """Will a judge of transport `kind` actually resume from `session_file`?
+
+    ONE answer for the pre-run banner and the report header. They each had their own copy
+    of this dispatch, and the header's had no ollama branch: an `[]` context file (which a
+    finished ollama turn can write) counted as memory there while the banner, asking
+    `ollama_context`, said "starting fresh" -- two lines of one run disagreeing."""
+    if kind == "codex":
+        return bool(codex_session_id(session_file, repo))
+    if kind == "ollama":
+        return bool(ollama_context(session_file))
+    return bool(read_session(session_file))
 
 
 # --- usage/quota accounting -------------------------------------------------------------
@@ -841,6 +868,32 @@ def clean_judge_text(s):
     if not s:
         return s
     return _C0.sub("", strip_ansi(s))
+
+
+_UNSAFE_CTL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)")
+
+
+def _ctl_picture(m):
+    o = ord(m.group())
+    return chr(0x2400 + o) if o < 0x20 else "␡" if o == 0x7f else f"\\x{o:02x}"
+
+
+def terminal_safe(s):
+    """Text bound for a terminal or a report file, with every control character made VISIBLE.
+
+    Only judge output was cleaned. The QUESTION is untrusted too once `--diff` is on: it
+    carries the reviewed repo's diff lines and untracked files byte for byte, and panel.md,
+    prompt.md, stdout and `--show` all repeated it -- so an OSC 52 sequence in a file under
+    review wrote the reviewer's clipboard the moment the report was printed (or `cat`-ed,
+    or `--show`n a week later). Applied at the OUTPUT boundary, so every route is covered,
+    including reports written by older versions.
+
+    Made visible (ESC -> U+241B, C1 -> `\\x9b`, a lone CR -> U+240D), not deleted: a
+    report on a change that ADDS an escape sequence should still show the reader that it
+    is there. The prompt SENT TO JUDGES keeps the raw bytes on purpose -- they are
+    reviewing the actual content, and an escape-injection bug is exactly what a judge must
+    be able to see; a judge is not a terminal. Tabs, newlines and CRLF pass through."""
+    return _UNSAFE_CTL.sub(_ctl_picture, s) if s else s
 
 
 def clean_prompt(s):
@@ -943,13 +996,73 @@ def emit(rundir, judge, prompt, res, live, tag=""):
     anonymised reviews -- there was no way to answer "what did this judge actually
     see?" after the fact. Writing on completion rather than at the end also means a
     panel killed halfway still leaves the answers it did collect.
+
+    The saved prompt goes through `terminal_safe`: it is what the judge was shown, with
+    control characters made visible rather than live, because the --runs hint tells the
+    user to `cat` it.
+
+    A run directory that stops being writable (disk full, removed under us) raised
+    OSError out of here, through the collection loop, and the panel died with a traceback
+    and no report. The answer is still in memory and still goes into the report, so say
+    loudly what was not saved and carry on.
     """
-    (rundir / f"{judge}{tag}.prompt.md").write_text(prompt)
-    (rundir / f"{judge}{tag}.md").write_text(res["text"] or "")
+    try:
+        (rundir / f"{judge}{tag}.prompt.md").write_text(terminal_safe(prompt))
+        (rundir / f"{judge}{tag}.md").write_text(res["text"] or "")
+    except OSError as e:
+        sys.stderr.write(f"llm-panel: WARNING could not save {judge}{tag} in {rundir} "
+                         f"({e.strerror or e}); its answer is in the report below only\n")
     if live:
         head = f"\n===== {judge}{tag} — {res['status']} in {res['secs']}s ====="
-        sys.stdout.write(f"{head}\n{res['text']}\n")
+        sys.stdout.write(terminal_safe(f"{head}\n{res['text']}\n"))
         sys.stdout.flush()
+
+
+def save_report(path, text):
+    """Write a run file; on failure say so on stderr and return False instead of raising.
+
+    `emit` and the final panel.md/run.json writes raised OSError on a run directory that
+    had stopped being writable, and the panel died with a traceback before printing the
+    report it had already assembled -- every answer lost to a cache-directory problem."""
+    try:
+        path.write_text(text)
+        return True
+    except OSError as e:
+        sys.stderr.write(f"llm-panel: WARNING could not write {path} ({e.strerror or e})\n")
+        return False
+
+
+def save_in_repo(repo, stem, doc):
+    """--save-here's copy. Returns the path written, or None after saying why on stderr.
+
+    `write_text` followed a symlink already sitting at the predictable name, so a tree
+    under review could plant `panel-<stamp>.md -> ~/.bashrc` and have the report written
+    THROUGH it. Create-exclusive and no-follow: an existing name -- link or file -- is
+    never touched; it is named on stderr and the next free name is used instead."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for n in range(100):
+        dest = repo / (f"{stem}.md" if n == 0 else f"{stem}-{n}.md")
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o666)
+        except FileExistsError:
+            sys.stderr.write(f"llm-panel: WARNING {dest} already exists (file or symlink); "
+                             f"--save-here will not write to or through it\n")
+            continue
+        except OSError as e:
+            sys.stderr.write(f"llm-panel: WARNING --save-here could not create {dest} "
+                             f"({e.strerror or e}); no copy saved in the repo\n")
+            return None
+        try:
+            with open(fd, "w", encoding="utf-8") as fh:
+                fh.write(doc)
+        except OSError as e:
+            sys.stderr.write(f"llm-panel: WARNING --save-here's copy {dest} is incomplete "
+                             f"({e.strerror or e})\n")
+            return None
+        return dest
+    sys.stderr.write(f"llm-panel: WARNING --save-here found {stem}.md and 99 numbered "
+                     f"variants already taken in {repo}; no copy saved\n")
+    return None
 
 
 # HTTP statuses that genuinely mean "we reached the provider and it declined":
@@ -1895,7 +2008,21 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
     except FileNotFoundError as e:
         return result(name, "harness", f"transport missing: {e}", time.time() - t0)
     except Exception as e:  # never let one judge's crash take down the panel
-        return result(name, "harness", f"{type(e).__name__}: {e}", time.time() - t0)
+        # Converting a crash into `harness` is deliberate; discarding its traceback was not.
+        # The one-line message was all that survived anywhere, so a bug in OUR code could be
+        # named but never located. Keep the whole thing: on stderr, and next to the run.
+        tb = traceback.format_exc()
+        where = "stderr"
+        if live_path is not None:
+            try:
+                tb_file = pathlib.Path(live_path).with_name(f"{name}.traceback.txt")
+                tb_file.write_text(tb)
+                where = str(tb_file)
+            except OSError:
+                pass                       # stderr below still has it
+        sys.stderr.write(f"llm-panel: {name}: unexpected exception (reported as harness):\n{tb}")
+        return result(name, "harness", f"{type(e).__name__}: {e} (unexpected exception; full "
+                      f"traceback in {where})", time.time() - t0)
 
 
 REBUT_INSTRUCTIONS = (
@@ -2101,7 +2228,20 @@ def repo_claude_hazards(repo):
     return out
 
 
-def collect_diff(repo):
+# Untracked files whose NAME says "secret". `--diff` embeds untracked files verbatim, so an
+# un-ignored `.env` went to every remote judge. This is a name heuristic and nothing more:
+# a key in `notes.txt` still goes, and a tracked secret's diff is never filtered.
+SECRET_NAME_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
+                        "*.p12", "*.pfx", ".npmrc", ".pypirc", ".netrc", "credentials",
+                        "credentials.*", "secrets.*", "*.kdbx")
+
+
+def looks_secret(path):
+    name = pathlib.PurePath(path).name.lower()
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_NAME_PATTERNS)
+
+
+def collect_diff(repo, include_secrets=False):
     def git(*a):
         r = subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True)
         if r.returncode != 0:
@@ -2117,11 +2257,17 @@ def collect_diff(repo):
     if not _inside:
         die(f"--diff needs a git repository, and {repo} is not one", 7)
     # `git diff HEAD` fails outright before the first commit, so --diff could not
-    # review a brand-new repository at all. Staged-vs-empty-tree works either way.
+    # review a brand-new repository at all. The fallback was `git diff --cached`, which
+    # compares the INDEX: a staged file edited again after `git add` was reviewed as it was
+    # staged, and the unstaged edit went to nobody. Diff the WORKING TREE against the empty
+    # tree instead -- the unborn-repo analogue of `git diff HEAD`. Its id comes from git
+    # itself, so a SHA-256 repository gets the SHA-256 empty tree.
     has_head = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "HEAD"],
                               capture_output=True).returncode == 0
-    diff, too_big = read_capped(["git", "-C", repo, "diff"] + (["HEAD"] if has_head else ["--cached"]),
-                                DIFF_MAX_CHARS)
+    base = "HEAD" if has_head else git("hash-object", "-t", "tree", os.devnull).strip()
+    if not base:
+        die("--diff could not name the empty tree (`git hash-object -t tree` printed nothing)", 7)
+    diff, too_big = read_capped(["git", "-C", repo, "diff", base], DIFF_MAX_CHARS)
     if too_big:
         # CLI transports spill an oversized prompt to a file; the HTTP ones (ollama, the
         # vision judges) would send the whole thing. A multi-megabyte lockfile diff is not
@@ -2144,7 +2290,7 @@ def collect_diff(repo):
         # filenames meant a brand-new file -- the likeliest place for a fresh defect --
         # was reviewed by nobody while the panel looked complete.
         out += ["", "Untracked files (new, not yet in git):"]
-        shown, budget = 0, 200_000
+        shown, budget, withheld = 0, 200_000, []
         for f in files:
             if shown >= 40 or budget <= 0:
                 out += ["", f"... and {len(files) - shown} more untracked files not shown"]
@@ -2166,6 +2312,13 @@ def collect_diff(repo):
                 out += ["", f"--- {f} (symlink out of the repository — NOT read) ---"]
                 shown += 1
                 continue
+            # Both names: an innocuous link to an in-repo `.env` is the same secret.
+            if not include_secrets and (looks_secret(f) or looks_secret(src.resolve())):
+                out += ["", f"--- {f} (name looks like a secret file — contents WITHHELD; "
+                            f"--diff-include-secrets sends them) ---"]
+                withheld.append(f)
+                shown += 1
+                continue
             try:
                 # Read at most the cap. The previous version read the WHOLE file and
                 # truncated afterwards, so one stray multi-GB untracked file would be
@@ -2181,6 +2334,10 @@ def collect_diff(repo):
             budget -= len(data)
             shown += 1
             out += ["", f"--- {f} ---", "```", data.rstrip(), "```"]
+        if withheld:
+            sys.stderr.write(f"llm-panel: --diff withheld the contents of {len(withheld)} "
+                             f"untracked file(s) named like secrets ({', '.join(withheld)}); "
+                             f"--diff-include-secrets sends them\n")
     return "\n".join(out)
 
 
@@ -2324,7 +2481,7 @@ def _write_interrupted(rundir, judges, results, a, stamp, repo):
         r = results[j]
         if r["status"] == "ok":
             lines += [f"\n---\n\n## {j}  (`{ROSTER[j][1]}`) — {r['secs']}s", "", r["text"], ""]
-    (rundir / "panel.md").write_text("\n".join(lines))
+    (rundir / "panel.md").write_text(terminal_safe("\n".join(lines)))
     (rundir / "run.json").write_text(json.dumps({
         "stamp": stamp, "when": now(), "repo": repo, "thread": a.thread,
         "effort": a.effort, "rebut": bool(a.rebut), "synthesize": a.synthesize,
@@ -2575,7 +2732,10 @@ def repo_fingerprint(repo):
     root = pathlib.Path(repo)
     skip = {".git", "node_modules", "__pycache__", MATERIAL_DIRNAME, ".venv"}
     for p in root.rglob("*"):
-        if any(part in skip for part in p.parts):
+        # RELATIVE parts: matching the absolute path skipped EVERYTHING in a repo that
+        # lives under any `.venv`/`node_modules` directory, so the fingerprint was empty
+        # before and after and a judge's write could never be reported.
+        if any(part in skip for part in p.relative_to(root).parts):
             continue
         try:
             if p.is_file() and not p.is_symlink():
@@ -2898,7 +3058,11 @@ def main():
     ap.add_argument("prompt", nargs="?", help="the question; `-` or no argument reads stdin")
     ap.add_argument("-f", "--file", help="read the prompt from this file (`-` for stdin)")
     ap.add_argument("--diff", action="store_true",
-                    help="append the working tree's uncommitted diff and untracked files")
+                    help="append the working tree's uncommitted diff and untracked files "
+                         "(untracked files NAMED like secrets -- .env, *.pem, id_rsa ... -- are "
+                         "listed, their contents withheld)")
+    ap.add_argument("--diff-include-secrets", action="store_true",
+                    help="with --diff, send the contents of secret-named untracked files too")
     # default=None, not the roster string: the code needs to distinguish "user said
     # nothing" from "user chose these". Sniffing sys.argv for "--judges" missed the
     # equals form (--judges=codex), so --check silently re-expanded the roster AFTER
@@ -2908,7 +3072,8 @@ def main():
     ap.add_argument("--help-config", action="store_true",
                     help="print the roster config path and schema, then exit")
     ap.add_argument("--check", action="store_true",
-                    help="ping every selected judge and report what actually happened")
+                    help="ping the --judges named, or with no --judges EVERY roster judge "
+                         "(not just the default panel), and report what actually happened")
     ap.add_argument("--usage", action="store_true",
                     help="show the ChatGPT plan's 5-hour and weekly windows and banked resets")
     ap.add_argument("--reset-usage", action="store_true",
@@ -3085,7 +3250,9 @@ def main():
         last = sorted(outdir.glob("*/panel.md")) if outdir.exists() else []
         if not last:
             die(f"no panel run found under {outdir}")  # runs are kept outside the repo
-        sys.stdout.write(last[-1].read_text()); return
+        # terminal_safe HERE, not only when written: a panel.md from an older version (or
+        # an interrupted one) can hold a reviewed file's escape sequences verbatim.
+        sys.stdout.write(terminal_safe(last[-1].read_text())); return
 
     if a.runs:
         # Every run already persisted its prompt, each judge's prompt, each judge's
@@ -3115,6 +3282,8 @@ def main():
                 q = ""
                 if (rd / "prompt.md").is_file():
                     q = " ".join((rd / "prompt.md").read_text().split())[:70]
+                # Same boundary as --show: the prompt and old reports are untrusted text.
+                when, answered, q = (terminal_safe(x) for x in (when, answered, q))
                 rows.append((rd, when, judges_ran, answered, q,
                              root.name if a.all_repos else ""))
         if not rows:
@@ -3236,8 +3405,10 @@ def main():
     if not a.prompt or not a.prompt.strip():
         die("no prompt given (--list shows judges, --check pings them, --show reprints)")
     a.prompt = clean_prompt(a.prompt)
+    if a.diff_include_secrets and not a.diff:
+        die("--diff-include-secrets only means something with --diff", 2)
     if a.diff:
-        a.prompt = a.prompt.rstrip() + "\n\n" + collect_diff(repo)
+        a.prompt = a.prompt.rstrip() + "\n\n" + collect_diff(repo, a.diff_include_secrets)
 
     # A missing binary is ONE judge's problem. Dying here meant an absent opencode
     # cancelled the whole panel before Codex was ever asked -- and ollama judges
@@ -3285,7 +3456,7 @@ def main():
     try:
         rundir.mkdir(parents=True, exist_ok=True)
         os.chmod(rundir, 0o700)           # the prompt and every review live here
-        (rundir / "prompt.md").write_text(a.prompt)
+        (rundir / "prompt.md").write_text(terminal_safe(a.prompt))
     except OSError as e:
         die(f"cannot write the run directory {rundir}: {e.strerror or e}. Point "
             f"XDG_CACHE_HOME at somewhere writable.")
@@ -3328,10 +3499,7 @@ def main():
         sessions = {j: tdir / f"{j}.session" for j in judges}
         # Each transport is asked the question ITS OWN loader answers, so the banner cannot
         # claim memory a judge will not actually have.
-        resuming = [j for j in judges
-                    if (codex_session_id(sessions[j], repo) if ROSTER[j][0] == "codex"
-                        else ollama_context(sessions[j]) if ROSTER[j][0] == "ollama"
-                        else read_session(sessions[j]))]
+        resuming = [j for j in judges if carries_memory(ROSTER[j][0], sessions[j], repo)]
         # `--thread` promises every judge resumes its own session. The vision transport
         # never reads or writes session_file at all (0 references in its 80-line branch), so
         # two `--thread design` calls to vis-gpt are unrelated fresh completions. Saying so
@@ -3348,7 +3516,7 @@ def main():
                          f"fresh{': ' + ', '.join(resuming) if resuming else ''}\n")
         with open(os.open(tdir / f"turn-{turn:03d}.md", os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
                           0o600), "w", encoding="utf-8") as fh:
-            fh.write(a.prompt)
+            fh.write(terminal_safe(a.prompt))
 
     sys.stderr.write(f"llm-panel: asking {len(judges)} judges in parallel "
                      f"({', '.join(judges)}) — this takes as long as the slowest one\n")
@@ -3417,9 +3585,7 @@ def main():
 
     hdr = f"# Panel — {now()}"
     if a.thread:
-        alive = [j for j in judges if (codex_session_id(sessions[j], repo)
-                                       if ROSTER[j][0] == "codex"
-                                       else read_session(sessions[j]))]
+        alive = [j for j in judges if carries_memory(ROSTER[j][0], sessions[j], repo)]
         hdr += f"\n\n**Thread `{a.thread}`** — judges carrying memory of earlier turns: " \
                + (", ".join(alive) if alive else "none yet (first turn)")
     lines = [hdr, "", f"Judges: {', '.join(judges)}", ""]
@@ -3565,12 +3731,14 @@ def main():
                   f"judgment by those models. Re-run them before concluding anything."]
     lines[cost_at:cost_at] = costlines
 
-    doc = "\n".join(lines)
-    (rundir / "panel.md").write_text(doc)
+    # Every route out of here -- panel.md, stdout, --save-here -- carries the question, which
+    # with --diff is the reviewed repo's bytes. See terminal_safe.
+    doc = terminal_safe("\n".join(lines))
+    saved = save_report(rundir / "panel.md", doc)
     # Machine-readable sibling of panel.md. Anything that wants to RENDER a run should read
     # this rather than re-parse the prose: status, cost and timing are already structured
     # here, and a reporter scraping markdown goes stale the moment the wording changes.
-    (rundir / "run.json").write_text(json.dumps({
+    saved &= save_report(rundir / "run.json", json.dumps({
         "stamp": stamp, "when": now(), "repo": repo, "thread": a.thread,
         "effort": a.effort, "rebut": bool(a.rebut), "synthesize": a.synthesize,
         "images": [str(pathlib.Path(i).resolve()) for i in (a.image or [])],
@@ -3616,18 +3784,20 @@ def main():
             for _label, _fs in (("added", _added), ("removed", _removed),
                                 ("modified", _modified)):
                 for _f in _fs[:10]:
-                    sys.stderr.write(f"!!   {_label}: {_f}\n")
+                    sys.stderr.write(f"!!   {_label}: {terminal_safe(_f)}\n")
                 if len(_fs) > 10:
                     sys.stderr.write(f"!!   ... and {len(_fs) - 10} more {_label}\n")
 
     print(doc)
-    sys.stderr.write(f"\n[panel written to {rundir}]\n")
+    sys.stderr.write(f"\n[panel written to {rundir}]\n" if saved else
+                     f"\n[panel NOT fully saved in {rundir} -- see the warnings above; "
+                     f"the report printed above is the only complete copy]\n")
     if a.save_here:
         # Written only AFTER judging, and off by default: anything left inside the
         # repo is readable by the NEXT panel's judges.
-        dest = pathlib.Path(repo) / f"panel-{stamp}.md"
-        dest.write_text(doc)
-        sys.stderr.write(f"[copy saved in the repo at {dest} — future judges can read it]\n")
+        dest = save_in_repo(pathlib.Path(repo), f"panel-{stamp}", doc)
+        if dest:
+            sys.stderr.write(f"[copy saved in the repo at {dest} — future judges can read it]\n")
 
     # FAIL LOUD ON A DEGRADED BENCH. A 5-judge panel once came back with three judges at
     # `harness (0.0s)` -- no request ever left the machine, the key was simply absent from

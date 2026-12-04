@@ -2221,6 +2221,249 @@ with section("27.1 a panel no judge can run is refused with the setup in one sen
           and "PONG" in _p.stdout, True)
 
 
+# --- 31. robustness (2026-12-04 self-audit) --------------------------------------------
+# A 14-judge self-audit of llm-panel; a verifier reproduced each item before it was fixed.
+# Every control below was run against main at 1625a42 and failed there for the reason given.
+import datetime as _dt31, json as _json31, types as _types31, zoneinfo as _zi31  # noqa: E402
+
+_d31 = pathlib.Path(_tf26.mkdtemp())
+
+
+def _unborn31():
+    r = pathlib.Path(_tf26.mkdtemp(dir=_d31))
+    _sp26.run(["git", "-C", str(r), "init", "-q"], check=True)
+    # This machine's (or any machine's) global excludes must not decide what a control sees.
+    _sp26.run(["git", "-C", str(r), "config", "core.excludesFile", os.devnull], check=True)
+    return r
+
+
+def _diff31(repo, **kw):
+    """collect_diff exits on a git failure; a control has to report that, not end the suite."""
+    try:
+        with _ctx26.redirect_stderr(_io26.StringIO()):
+            return lp.collect_diff(str(repo), **kw)
+    except SystemExit as e:
+        return f"<collect_diff exited {e.code}>"
+
+
+def _rundirs31(cache):
+    return sorted(cache.glob("llm-panel/runs/*/*/"))
+
+
+with section("31.1 untrusted --diff text reaches no terminal or report with live escapes (E3)"):
+    # Only JUDGE output was cleaned. With --diff the question carries the reviewed repo's
+    # bytes, and stdout, panel.md, prompt.md, <judge>.prompt.md and --show all repeated an
+    # OSC 52 (clipboard write) from a file under review verbatim. Old code: ESC in all five.
+    _osc31, _csi31 = "\x1b]52;c;cHduZWQ=\x07", "\x1b[31mred\x1b[0m"
+    _r = _repo26(**{"evil.txt": f"untracked {_osc31} {_csi31}\n"})
+    (_r / "a.txt").write_text(f"tracked {_osc31}\n")               # the tracked-diff route too
+    _c = _d31 / "cache31.1"
+    _p = _run26(["--diff", "--judges", "codex", "q"], _r, cache=_c)
+    check("31.1 (setup) the panel ran", _p.returncode == 0 and "PONG" in _p.stdout, True)
+    check("31.1 stdout carries no ESC byte", "\x1b" in _p.stdout, False)
+    _rd = _rundirs31(_c)
+    for _f in ("panel.md", "prompt.md", "codex.prompt.md"):
+        _t = (_rd[-1] / _f).read_text() if _rd and (_rd[-1] / _f).is_file() else None
+        check(f"31.1 {_f} carries no ESC byte", _t is not None and "\x1b" not in _t, True)
+    check("31.1 positive: both sequences are still SHOWN, made visible",
+          _p.stdout.count("␛]52;c;cHduZWQ=␇") >= 2, True)
+    check("31.1 positive: the prompt the JUDGES get keeps the raw bytes (by design)",
+          "\x1b]52" in _diff31(_r), True)
+    # A report written before the fix -- or by any other writer -- still holds the bytes.
+    if _rd:
+        (_rd[-1] / "panel.md").write_text(f"# Panel — old\n\nold question {_osc31}\n")
+        (_rd[-1] / "prompt.md").write_text(f"old prompt {_osc31}")
+    _p = _run26(["--show"], _r, cache=_c)
+    check("31.1 --show of an OLD report holding escapes prints none",
+          _p.returncode == 0 and "old question" in _p.stdout and "\x1b" not in _p.stdout, True)
+    _p = _run26(["--runs"], _r, cache=_c)
+    check("31.1 --runs quoting an OLD prompt prints no escape",
+          _p.returncode == 0 and "old prompt" in _p.stdout and "\x1b" not in _p.stdout, True)
+    # The Ctrl-C report is a separate writer.
+    _ird = _d31 / "interrupted"; _ird.mkdir()
+    _a31 = _types31.SimpleNamespace(prompt=f"q {_osc31}", thread=None, effort=None,
+                                    rebut=False, synthesize=None, image=None)
+    lp._write_interrupted(_ird, ["codex"], {}, _a31, "s", str(_r))
+    check("31.1 the interrupted panel.md carries no ESC byte",
+          "\x1b" in (_ird / "panel.md").read_text(), False)
+
+with section("31.2 a codex session file that is valid JSON but not an object is no session (E4)"):
+    # `json.loads("12345")` is an int and `.get` on it raised AttributeError from the
+    # unguarded --thread banner: the whole run crashed. Old code: AttributeError here.
+    _f = _d31 / "s.session"
+    _f.write_text("12345")
+    check("31.2 `12345` -> None", lp.codex_session_id(_f, "/x"), None)
+    _f.write_text("[1, 2]")
+    check("31.2 a list -> None", lp.codex_session_id(_f, "/x"), None)
+    _f.write_text('{"sandbox":"read-only","cwd":"/x","id":"abc"}')
+    check("31.2 positive: a real record still resumes", lp.codex_session_id(_f, "/x"), "abc")
+
+with section("31.3 a non-UTF-8 credential file warns, names itself, and breaks nothing (E5)"):
+    # load_credentials caught OSError only and runs at import, so UnicodeDecodeError from one
+    # garbled file killed every command, --help included. Old code: exit 1 with a traceback.
+    _bad = _d31 / "bad.env"; _bad.write_bytes(b"OPENROUTER_API_KEY=\xff\xfe\n")
+    _good = _d31 / "good.env"; _good.write_text("OPENROUTER_API_KEY=sk-ctl\n")
+    _p = _run26(["--help"], _d31, LLM_PANEL_CREDENTIALS=f"{_bad}{os.pathsep}{_good}")
+    check("31.3 --help still works", _p.returncode == 0 and "usage" in _p.stdout, True)
+    check("31.3 and the warning names the file (fail loud, not a silent skip)",
+          str(_bad) in _p.stderr and "Traceback" not in _p.stderr, True)
+    _env31, _err = {}, _io26.StringIO()
+    with _ctx26.redirect_stderr(_err):
+        _got = lp.load_credentials(["OPENROUTER_API_KEY"], files=[_bad, _good], env=_env31)
+    check("31.3 positive: the next file in the list still supplies the key",
+          (_got, _env31.get("OPENROUTER_API_KEY")), ({"OPENROUTER_API_KEY": str(_good)}, "sk-ctl"))
+
+with section("31.4 a repo under a node_modules/.venv path still fingerprints (E6)"):
+    # The skip set matched ABSOLUTE path parts, so a repo anywhere below a `node_modules` or
+    # `.venv` fingerprinted empty and the tree-changed warning could never fire. Old: {}.
+    _r = _d31 / "node_modules" / "proj"
+    (_r / "node_modules").mkdir(parents=True)
+    (_r / "a.txt").write_text("x"); (_r / "node_modules" / "dep.js").write_text("y")
+    _fp = lp.repo_fingerprint(str(_r))
+    check("31.4 the repo's own file is fingerprinted", "a.txt" in _fp, True)
+    check("31.4 positive: node_modules INSIDE the repo is still skipped",
+          any("dep.js" in k for k in _fp), False)
+
+with section("31.5 an empty ollama context is not 'carrying memory' in the report (E7)"):
+    # The banner asked ollama_context(); the report header asked read_session(), for which
+    # the `[]` a finished ollama turn writes is non-empty text. One run, two answers.
+    # Old code: the header named local-small as carrying memory.
+    class _Ctx31(_hs26.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = _json31.dumps({"response": "PONG", "done": True, "done_reason": "stop",
+                                  "context": []}).encode() + b"\n"
+            self.send_response(200); self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a): pass
+    _srv = _ss26.TCPServer(("127.0.0.1", 0), _Ctx31); _srv.daemon_threads = True
+    _th26.Thread(target=_srv.serve_forever, daemon=True).start()
+    try:
+        _r, _c = _repo26(), _d31 / "cache31.5"
+        _host = f"127.0.0.1:{_srv.server_address[1]}"
+        _p = _run26(["--thread", "t", "--judges", "local-small", "q"], _r, cache=_c,
+                    OLLAMA_HOST=_host)
+        _sess = sorted(_c.glob("llm-panel/threads/*/local-small.session"))
+        check("31.5 (setup) the judge answered and left an `[]` context",
+              _p.returncode == 0 and "PONG" in _p.stdout and bool(_sess)
+              and _sess[0].read_text().strip() == "[]", True)
+        check("31.5 the header does not claim memory the judge will not have",
+              "earlier turns: none yet" in _p.stdout, True)
+        _p = _run26(["--thread", "t", "--judges", "local-small", "q"], _r, cache=_c,
+                    OLLAMA_HOST=_host)
+        check("31.5 turn 2: banner and header agree (no judge resuming)",
+              "0 judge(s) resuming" in _p.stderr and "earlier turns: none yet" in _p.stdout, True)
+    finally:
+        _srv.shutdown()
+
+with section("31.6 --save-here never writes through a planted symlink (E8)"):
+    # `write_text` followed whatever already sat at panel-<stamp>.md. The stamp is the
+    # second the run started, so plant a link for each of the next 40 seconds.
+    # Old code: the target outside the repo was overwritten with the report.
+    _r, _c = _repo26(), _d31 / "cache31.6"
+    _tgt = _d31 / "outside.txt"; _tgt.write_text("ORIGINAL")
+    _now = _dt31.datetime.now(_zi31.ZoneInfo("America/New_York"))      # _run26's TZ
+    for _s in range(-2, 40):
+        _stamp = (_now + _dt31.timedelta(seconds=_s)).strftime("%Y%m%d-%H%M%S")
+        (_r / f"panel-{_stamp}.md").symlink_to(_tgt)
+    _p = _run26(["--save-here", "--judges", "codex", "q"], _r, cache=_c)
+    check("31.6 (setup) the panel ran", _p.returncode == 0 and "PONG" in _p.stdout, True)
+    check("31.6 the symlink target is untouched", _tgt.read_text(), "ORIGINAL")
+    _copies = [f for f in _r.glob("panel-*.md") if not f.is_symlink()]
+    check("31.6 positive: a copy was still saved, under a free name, and the clash was named",
+          len(_copies) == 1 and "PONG" in _copies[0].read_text()
+          and "already exists" in _p.stderr, True)
+
+with section("31.7 --diff in a repo with no commits sees unstaged edits (E9)"):
+    # The unborn fallback was `git diff --cached` -- the INDEX -- so an edit made after
+    # `git add` was never reviewed. Old code: UNSTAGED-EDIT missing.
+    _r = _unborn31()
+    (_r / "f.txt").write_text("staged-line\n")
+    _sp26.run(["git", "-C", str(_r), "add", "f.txt"], check=True)
+    (_r / "f.txt").write_text("staged-line\nUNSTAGED-EDIT\n")
+    (_r / "new.txt").write_text("untracked-body\n")
+    _out = _diff31(_r)
+    check("31.7 the unstaged edit is in the diff", "UNSTAGED-EDIT" in _out, True)
+    check("31.7 positive: staged content and untracked files still are",
+          "staged-line" in _out and "untracked-body" in _out, True)
+    _sp26.run(["git", "-C", str(_r), "-c", "user.email=c@c", "-c", "user.name=c",
+               "commit", "-qm", "c"], check=True)
+    (_r / "f.txt").write_text("staged-line\nAFTER-COMMIT\n")
+    check("31.7 positive: with a HEAD the working tree is still what is diffed",
+          "AFTER-COMMIT" in _diff31(_r), True)
+
+with section("31.8 a run directory that stops being writable does not lose the report (E10)"):
+    # emit() and the final panel.md write raised OSError up through the collection loop:
+    # traceback, exit 1, and the answers already in memory were never printed.
+    # Old code: exit 1, no PONG on stdout. (Root ignores permissions, so skip as root.)
+    if os.geteuid() != 0:
+        _c = _d31 / "cache31.8"
+        _b31 = _d31 / "bin31.8"; _b31.mkdir()
+        (_b31 / "codex").write_text((_bin26 / "codex").read_text().replace(
+            "  exec) ", f"  exec) chmod 500 {_c}/llm-panel/runs/*/*/ ; ", 1))
+        (_b31 / "codex").chmod(0o755)
+        _r = _repo26()
+        _p = _run26(["--judges", "codex", "q"], _r, cache=_c, PATH=f"{_b31}:/usr/bin:/bin")
+        for _d in _rundirs31(_c):
+            _d.chmod(0o700)
+        check("31.8 the report still reaches stdout, no traceback",
+              "PONG" in _p.stdout and "Traceback" not in _p.stderr, True)
+        check("31.8 and the unsaved files are named on stderr",
+              "could not save codex" in _p.stderr and "panel.md" in _p.stderr
+              and "NOT fully saved" in _p.stderr, True)
+        check("31.8 the panel's own verdict (exit 0: the judge answered) is unchanged",
+              _p.returncode, 0)
+
+with section("31.9 a judge's unexpected exception keeps its traceback (D4)"):
+    # `except Exception` turns a crash into `harness` on purpose; the traceback was dropped
+    # everywhere, so the one-line message could name a bug but never locate it.
+    # Old code: no traceback file, and the message does not point anywhere.
+    _saved31 = lp.ollama_context
+    lp.ollama_context = lambda f: (_ for _ in ()).throw(RuntimeError("ctl-boom"))
+    _err = _io26.StringIO()
+    try:
+        with _ctx26.redirect_stderr(_err):
+            _res = lp._ask("local-small", "q", str(_d31), 1, session_file=_d31 / "x.session",
+                           live_path=_d31 / "local-small.live.md")
+    finally:
+        lp.ollama_context = _saved31
+    _tb = _d31 / "local-small.traceback.txt"
+    check("31.9 still `harness` (the design is kept)", _res["status"], "harness")
+    check("31.9 the traceback is on disk, with the frame that raised",
+          _tb.is_file() and "ctl-boom" in _tb.read_text() and "Traceback" in _tb.read_text(), True)
+    check("31.9 the harness message points at it", str(_tb) in _res["text"], True)
+    check("31.9 and stderr has it too", "ctl-boom" in _err.getvalue()
+          and "Traceback" in _err.getvalue(), True)
+
+with section("31.10 --check's help says it pings the whole roster (E2)"):
+    # Behaviour pinned by 23.8 and README; the help said "every selected judge".
+    _p = _run26(["--help"], _d31)
+    check("31.10 --help names the whole-roster default",
+          "with no --judges EVERY roster judge" in " ".join(_p.stdout.split()), True)
+
+with section("31.11 --diff withholds untracked files NAMED like secrets (B3)"):
+    # Untracked files were embedded verbatim, so an un-ignored `.env` went to every remote
+    # judge. Old code: the secret text was in the prompt.
+    _r = _unborn31()
+    (_r / ".env").write_text("API_KEY=ctl-hunter2\n")
+    (_r / "deploy.PEM").write_text("ctl-pem-body\n")
+    (_r / "notes.txt").write_text("ordinary-body\n")
+    (_r / "alias.txt").symlink_to(".env")              # an innocuous name for the same file
+    _out = _diff31(_r)
+    check("31.11 the .env contents are withheld", "ctl-hunter2" in _out, False)
+    check("31.11 a *.pem (any case) is withheld", "ctl-pem-body" in _out, False)
+    check("31.11 a link with an innocent name to a secret is withheld", _out.count("WITHHELD"), 3)
+    check("31.11 positive: the names are still listed, and ordinary files still sent",
+          ".env" in _out and "deploy.PEM" in _out and "ordinary-body" in _out, True)
+    _out = _diff31(_r, include_secrets=True)
+    check("31.11 positive: --diff-include-secrets sends them",
+          "ctl-hunter2" in _out and "ctl-pem-body" in _out, True)
+    _p = _run26(["--diff-include-secrets", "--judges", "codex", "q"], _repo26())
+    check("31.11 the flag without --diff is refused, not ignored",
+          _p.returncode == 2 and "only means something with --diff" in _p.stderr, True)
+
+
 print(f"\nFAILED ({len(FAILED)} of {COUNT} failing)" if FAILED else f"\nall {COUNT} controls green")
 for f in FAILED:
     print("  -", f)

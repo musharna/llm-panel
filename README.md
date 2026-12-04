@@ -380,7 +380,14 @@ nothing.
 
 - **The judge roster's shipped defaults will not work for you** until you configure it.
 - **Judges can read the working tree.** `--diff` sends untracked file contents to remote
-  APIs. Don't point it at a repo holding secrets you haven't gitignored.
+  APIs. It withholds an untracked file's contents (listing only its name) when the file's
+  name, or a symlink's target name, matches `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
+  `id_ed25519*`, `*.p12`, `*.pfx`, `.npmrc`, `.pypirc`, `.netrc`, `credentials`,
+  `credentials.*`, `secrets.*` or `*.kdbx` (case-insensitive); `--diff-include-secrets`
+  sends them anyway. That is a filename heuristic, not a secret scanner: a key inside any
+  other untracked file is sent, the tracked diff is never filtered, and judges that read
+  the tree can open any file. Don't point it at a repo holding secrets you haven't
+  gitignored.
 - **Reviewing a repository means trusting its `.opencode/`, `opencode.json[c]`,
   `.claude/settings*.json` hooks and `.mcp.json`.**
   opencode loads plugins, tools and agent definitions from the tree it is pointed at, so
