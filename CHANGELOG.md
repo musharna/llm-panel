@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased — 2026-12-04 self-audit
+
+llm-panel ran a 14-judge panel on its own main script. Every finding below was reproduced by
+a probe before it was fixed, and every fix has a control (sections 28–32) that fails on 0.1.9.
+
+**Judges can no longer read outside the reviewed tree or see your secrets**
+- codex: `-s read-only` restricted writes, not reads, so a codex judge could print any file you
+  can read (a canary outside the repo came back verbatim). Codex judges now run in a
+  permission profile that reads only the repo, system paths and codex's own install. A codex
+  config that would make codex ignore that profile (`sandbox_mode`, etc.) is a `harness`
+  failure that names the file, instead of a silent unconfined run.
+- claude: judges run with `--restricted --tools Read,Grep,Glob --strict-mcp-config`. Before,
+  they loaded the reviewed repo's project settings, every user MCP server and WebFetch, and
+  Read reached outside the repo. Needs a claude CLI with `--restricted`.
+- opencode: the shipped `panelist` sets `external_directory: deny`. Unset, opencode asked,
+  auto-rejected and ended the turn, which was reported as "the provider would not serve";
+  that case is now `harness` with the fix named.
+- Judge processes get an allowlisted environment plus their own transport's key, not your
+  whole shell: `GITHUB_TOKEN`, AWS keys and the like no longer reach a prompt-injected
+  `env`. `LLM_PANEL_PASS_ENV` passes extra names. `OPENCODE_CONFIG*`/`OPENCODE_PERMISSION`
+  never reach a judge, since the trust gate cannot see them.
+
+**The trust gate (exit 9) catches what it missed**
+- `.claude/settings*.json` is parsed, not substring-searched: `"hooks"` passed before.
+  Credential helpers, `env`, `statusLine`, MCP and plugin keys are hazards too; an
+  unparseable file fails closed.
+- opencode permission maps are evaluated rule by rule: `bash: {"*": "allow"}` was judged
+  read-only. `ask` counts as not-denied, and unknown shapes fail closed.
+- A reviewed tree may not define or override any opencode agent (a repo could replace the
+  panelist's prompt or model), except the shipped `panelist` block verbatim.
+- Every directory opencode loads config from is checked, from the reviewed directory up to the
+  git root. A parent `opencode.json` used to load unchecked when reviewing a subdirectory.
+
+**Interrupts, hangs and exit codes**
+- Ctrl-C or SIGTERM during the rebuttal round or synthesis kills the running judges, writes
+  `panel.md`/`run.json` with what landed (and the phase), and exits 130. A synthesizer used
+  to outlive llm-panel, and the rebuttal round waited out its timeout and wrote nothing.
+- An interrupt no longer waits for a hung ollama or vision request.
+- `--diff` drains git's stderr and stdout together, under a 120 s deadline (exit 7).
+- **New exit 5:** no judge produced an answer. Such a panel used to exit 0. `action.yml` fails
+  the job on 5.
+- Only genuine usage limits are recorded as limits, and the next run's NOTE quotes the
+  provider's own message. Image-capability and length stops were reported as usage limits.
+- A codex provider 5xx/overloaded error is `unavailable`, like the other transports, not
+  `harness`.
+
+**Smaller fixes**
+- Terminal escapes in reviewed content (an OSC 52 clipboard write, say) are shown visibly in
+  stdout, `panel.md`, `prompt.md` and `--show`, never executed. Judges still get the raw bytes.
+- `--diff` withholds the contents of untracked files with secret-looking names (`.env`,
+  `*.pem`, `id_rsa*`, `credentials*`…), listing them by name; `--diff-include-secrets` sends
+  them. It's a name heuristic: tracked files are sent as before.
+- `--diff` in a repo with no commits includes unstaged edits.
+- `--save-here` never writes through an existing file or symlink.
+- A judge crash's traceback is saved next to the run and named in the `harness` message.
+- These no longer crash or mislead: a non-object codex session file, a non-UTF-8 credential
+  file (now a warning naming it), a repo under a `.venv`/`node_modules` path (the
+  tree-changed check saw nothing), the `--thread` header for an empty ollama context, and an
+  unwritable run directory (the report still prints).
+- Existing codex `--thread` sessions start fresh: they were recorded under the old sandbox.
+
 ## 0.1.9 — 2026-09-26
 
 - README numbers are traceable: the panel cost quotes the PR #3 comment it comes from; the

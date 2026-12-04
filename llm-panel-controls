@@ -3180,6 +3180,45 @@ with section("31.11 --diff withholds untracked files NAMED like secrets (B3)"):
           _p.returncode == 2 and "only means something with --diff" in _p.stderr, True)
 
 
+# --- 32. opencode permission requests (2026-12-04 live check) ---------------------------
+# Found by the live canary run after the self-audit merge: a judge asked to read a file
+# outside the tree triggered opencode's `external_directory` permission, which panelist left
+# at its default 'ask'. A non-interactive run auto-rejects it and the turn ends (finish
+# `tool-calls`, no text), and llm-panel called that "the provider would not serve right now".
+# Both controls fail on 1625a42: the shipped agent had no such key, and the stream below
+# classified as `unavailable`.
+with section("32.1 the shipped panelist denies reads outside the tree"):
+    check("32.1 PANELIST_AGENT sets external_directory to deny",
+          lp.PANELIST_AGENT["permission"].get("external_directory"), "deny")
+
+with section("32.2 an auto-rejected permission is our config, not the provider"):
+    # The stub prints opencode's own plain chrome line, then the events it emitted live.
+    _d32 = pathlib.Path(_tf.mkdtemp())
+    (_d32 / "opencode").write_text(
+        "#!/bin/sh\n"
+        "echo '! permission requested: external_directory (/elsewhere/*); auto-rejecting' >&2\n"
+        "cat <<'EOF'\n" + "\n".join(_json.dumps(e) for e in [
+            {"type": "step_start", "part": {"type": "step-start"}},
+            {"type": "tool_use", "part": {"tool": "read", "state": {
+                "status": "error",
+                "error": "The user rejected permission to use this specific tool call."}}},
+            {"type": "step_finish", "part": {"reason": "tool-calls"}}]) + "\nEOF\n")
+    (_d32 / "opencode").chmod(0o755)
+    _os.environ.setdefault("OPENROUTER_API_KEY", "dummy-for-control")
+    _saved32 = _os.environ["PATH"]
+    _os.environ["PATH"] = str(_d32) + _os.pathsep + _saved32
+    try:
+        _r = lp._ask("or-kimi", "q", str(pathlib.Path(_tf.mkdtemp())), 60)
+    finally:
+        _os.environ["PATH"] = _saved32
+    check("32.2 status is harness", _r["status"], "harness")
+    check("32.2 the message quotes opencode's line and names the fix",
+          "auto-rejecting" in _r["text"] and "external_directory: deny" in _r["text"], True)
+    # Positive control: a provider's own 'length' stop with no permission line is unchanged.
+    check("32.2 positive: finish 'length' alone is still unavailable",
+          _ask_stub(_LENGTH)["status"], "unavailable")
+
+
 print(f"\nFAILED ({len(FAILED)} of {COUNT} failing)" if FAILED else f"\nall {COUNT} controls green")
 for f in FAILED:
     print("  -", f)

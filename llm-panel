@@ -575,7 +575,8 @@ PANELIST_AGENT = {
     "tools": {"write": False, "edit": False, "patch": False, "bash": False,
               "webfetch": False, "task": False, "websearch": False, "skill": False,
               "read": True, "grep": True, "glob": True, "list": True},
-    "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny"},
+    "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny",
+                   "external_directory": "deny"},
     "prompt": "You are one judge on an independent panel. Answer the question directly and "
               "concisely. You have READ-ONLY tools (read, grep, glob, list) over the current "
               "directory: use them to verify a claim against the actual code whenever that "
@@ -2290,6 +2291,21 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                           time.time() - t0, meta)
         if err:
             return _classify_error(name, err, time.time() - t0, meta, peers)
+        # opencode ASKS for a permission the agent does not settle (e.g. a read outside the
+        # tree when `external_directory` is unset), a non-interactive run auto-rejects it,
+        # and the turn ends with finish `tool-calls` and no text. That is OUR config, not the
+        # provider: measured 2026-12-04, three judges were reported "the provider would not
+        # serve right now" for exactly this.
+        rejected = next((l.strip() for l in raw.splitlines()
+                         if "auto-rejecting" in l.lower()
+                         and not l.lstrip().startswith("{")), "")
+        if rejected:
+            return result(name, "harness",
+                          f"opencode auto-rejected a permission request and the judge stopped "
+                          f"without answering: {rejected!r}. Our agent config left that "
+                          f"permission at 'ask'; set it to 'deny' in the panelist agent "
+                          f"(opencode.jsonc ships `external_directory: deny`) so the judge "
+                          f"gets a refusal and carries on.", time.time() - t0, meta)
         # The judge's WORDS may still be in the stream in a shape the inline loop above
         # did not collect. stream_text was written for exactly this and wired into the
         # TIMEOUT exit only -- this exit kept dumping protocol. A recovery that guards one
