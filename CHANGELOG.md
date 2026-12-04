@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased — 2026-12-04 self-audit
+## 0.2.0 — 2026-12-04
 
-llm-panel ran a 14-judge panel on its own main script. Every finding below was reproduced by
-a probe before it was fixed, and every fix has a control (sections 28–32) that fails on 0.1.9.
+Fixes from a 14-judge panel run on llm-panel's own main script, plus the gaps that audit
+left open. Every finding below was reproduced by a probe before it was fixed, and every fix
+has a control (sections 28–34) that fails on the code before it.
 
 **Judges can no longer read outside the reviewed tree or see your secrets**
 - codex: `-s read-only` restricted writes, not reads, so a codex judge could print any file you
@@ -21,6 +22,16 @@ a probe before it was fixed, and every fix has a control (sections 28–32) that
   whole shell: `GITHUB_TOKEN`, AWS keys and the like no longer reach a prompt-injected
   `env`. `LLM_PANEL_PASS_ENV` passes extra names. `OPENCODE_CONFIG*`/`OPENCODE_PERMISSION`
   never reach a judge, since the trust gate cannot see them.
+- Secret-named files in the reviewed tree (`.env`, `*.pem`, `id_rsa*`, `credentials*`…) are
+  unreadable to every judge: codex deny globs, a claude `Read()` deny per name, and a `read`
+  map in the opencode panelist. The gate refuses (exit 9) an installed panelist that leaves
+  one readable. The names are the same list `--diff` uses.
+- Auto-loaded instruction files no longer reach judges as instructions: codex runs with
+  `project_doc_max_bytes=0` and repo skills disabled, claude with `--safe-mode`, and opencode
+  with `OPENCODE_DISABLE_PROJECT_CONFIG` and `OPENCODE_DISABLE_CLAUDE_CODE` (which also kept
+  your own `~/.claude/CLAUDE.md` out of opencode judges). The files stay readable as content.
+  As a result, opencode judges ignore a repo-local `opencode.jsonc`, so the `panelist` agent
+  must be in your global opencode config.
 
 **The trust gate (exit 9) catches what it missed**
 - `.claude/settings*.json` is parsed, not substring-searched: `"hooks"` passed before.
@@ -37,6 +48,9 @@ a probe before it was fixed, and every fix has a control (sections 28–32) that
 - Ctrl-C or SIGTERM during the rebuttal round or synthesis kills the running judges, writes
   `panel.md`/`run.json` with what landed (and the phase), and exits 130. A synthesizer used
   to outlive llm-panel, and the rebuttal round waited out its timeout and wrote nothing.
+- So does an interrupt between phases or while the report is being written; it used to die
+  on Python's default KeyboardInterrupt with no report. The interrupted report is written to
+  a temp file and renamed into place.
 - An interrupt no longer waits for a hung ollama or vision request.
 - `--diff` drains git's stderr and stdout together, under a 120 s deadline (exit 7).
 - **New exit 5:** no judge produced an answer. Such a panel used to exit 0. `action.yml` fails
@@ -50,11 +64,14 @@ a probe before it was fixed, and every fix has a control (sections 28–32) that
   `harness`.
 
 **Smaller fixes**
+- Cleanups run through llm-panel's own registry on an interrupt, not CPython's private
+  `atexit._run_exitfuncs` (which also ran every other atexit handler in the process).
 - Terminal escapes in reviewed content (an OSC 52 clipboard write, say) are shown visibly in
   stdout, `panel.md`, `prompt.md` and `--show`, never executed. Judges still get the raw bytes.
 - `--diff` withholds the contents of untracked files with secret-looking names (`.env`,
   `*.pem`, `id_rsa*`, `credentials*`…), listing them by name; `--diff-include-secrets` sends
-  them. It's a name heuristic: tracked files are sent as before.
+  them. Tracked secret-named files have their diff withheld too (both sides of a rename,
+  and deletions); if they are the only changes, `--diff` exits 8. It's a name heuristic.
 - `--diff` in a repo with no commits includes unstaged edits.
 - `--save-here` never writes through an existing file or symlink.
 - A judge crash's traceback is saved next to the run and named in the `harness` message.

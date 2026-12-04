@@ -73,7 +73,7 @@ reported as `harness`:
 | `recall/aacr-upstream` | runs the panel over AACR-Bench PRs and hands the findings to **upstream's** evaluator  |
 | `recall/aacr-score`    | invokes that evaluator, and refuses to report a number from a judge that isn't running |
 | `claimlib.py`          | the one measurement boundary: reviews → span-grounded observations                     |
-| `*-controls`           | the regression suites — 1255 controls, most of them tied to a defect that shipped      |
+| `*-controls`           | the regression suites — 1300 controls, most of them tied to a defect that shipped      |
 
 ## Beside the review bots
 
@@ -257,7 +257,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: musharna/llm-panel@v0.1.9
+      - uses: musharna/llm-panel@v0.2.0
         with:
           openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
           # judges: or-glm,or-kimi,or-deepseek   timeout: "600"   extra-args: --rebut
