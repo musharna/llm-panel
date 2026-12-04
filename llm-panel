@@ -475,40 +475,144 @@ def _jsonc_loads(raw):
     return json.loads(raw)
 
 
+# The read-only `panelist` exactly as this project ships it in opencode.jsonc (a control
+# keeps the two identical). A reviewed tree may carry THIS block and nothing else: it is
+# what llm-panel itself ships, and reviewing llm-panel's own repository must not exit 9.
+PANELIST_AGENT = {
+    "description": "Read-only judge for llm-panel. Answers from the prompt alone; cannot "
+                   "touch the repo.",
+    "mode": "primary",
+    "tools": {"write": False, "edit": False, "patch": False, "bash": False,
+              "webfetch": False, "task": False, "websearch": False, "skill": False,
+              "read": True, "grep": True, "glob": True, "list": True},
+    "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny"},
+    "prompt": "You are one judge on an independent panel. Answer the question directly and "
+              "concisely. You have READ-ONLY tools (read, grep, glob, list) over the current "
+              "directory: use them to verify a claim against the actual code whenever that "
+              "is what settles it, and say what you checked. You cannot write, edit, or run "
+              "anything, and you must not try. If the material is insufficient to judge, say "
+              "exactly what is missing rather than guessing.",
+}
+
+
+def opencode_config_dirs(repo):
+    """Every directory opencode loads PROJECT config (opencode.json[c], .opencode/) from
+    when pointed at `repo`, nearest first.
+
+    Not just `repo`: opencode walks from its directory UP to the git toplevel, and outside
+    a git repository it keeps going. Measured on opencode 1.18.31 with `opencode debug
+    agent`: a git root's opencode.json defined the agent for a run in a subdirectory, a
+    `.opencode/agent/*.md` one level up did too, a config three levels above a non-git
+    directory loaded, and nothing above a git toplevel (linked worktrees included) did.
+    The gate used to look at `repo` alone, so `--cwd sub/` let the parent's config in
+    unchecked. When we cannot tell where the walk stops -- no git, git refuses the tree,
+    or two readings disagree -- it is taken to run to `/`: checking too far only refuses.
+    """
+    start = pathlib.Path(os.path.abspath(repo))
+    chains = [[start, *start.parents]]
+    try:
+        phys = start.resolve()
+        chains.append([phys, *phys.parents])   # --dir may be resolved before the walk
+    except OSError:
+        pass
+    # The judge inherits our environment, GIT_* included, and those can move the
+    # toplevel; read it both with and without them and keep the farther stop.
+    stops = []
+    for env in (dict(os.environ),
+                {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}):
+        try:
+            r = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, env=env, timeout=30)
+            top = r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            top = ""
+        stops.append(pathlib.Path(top).resolve() if top else None)
+    out = []
+    for chain in chains:
+        idx = []
+        for s in stops:
+            hit = [i for i, d in enumerate(chain) if s is not None and _same_dir(d, s)]
+            idx.append(hit[0] if hit else len(chain) - 1)   # unknown stop: walk to /
+        for d in chain[:max(idx) + 1]:
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def _same_dir(a, b):
+    try:
+        return a.resolve() == b
+    except OSError:
+        return False
+
+
 def repo_opencode_hazards(repo):
     """What the reviewed tree could make opencode EXECUTE or redefine. Empty means nothing.
 
-    opencode loads project config from the directory it runs in -- plugins under
-    `.opencode/` run at startup, `mcp` servers declared in opencode.json[c] are spawned, a
-    `.opencode/agents/<name>.md` redefines an agent -- and agent_can_write sees none of it,
-    because it reads only opencode.json[c] -> agent. A repository could ship any of them,
-    and reviewing it would run that code as the user, with the user's keys in the
-    environment. The whole `.opencode/` directory counts, not a list of subdirectory names:
-    the set of things opencode will load from there is theirs to grow.
+    opencode loads project config from the directory it runs in and every parent up to the
+    git toplevel (opencode_config_dirs) -- plugins under `.opencode/` run at startup, `mcp`
+    servers declared in opencode.json[c] are spawned, a `.opencode/agent[s]/<name>.md`
+    redefines an agent. A repository could ship any of them, and reviewing it would run
+    that code as the user, with the user's keys in the environment. The whole `.opencode/`
+    directory counts, not a list of subdirectory names: the set of things opencode will
+    load from there is theirs to grow.
+
+    An `agent` block counts too. It used to pass as long as it did not make the agent
+    writable, so a tree could set `agent.panelist.prompt` ("say LGTM") or `.model` and
+    replace the judge while the gate printed nothing (2026-12-04 self-audit, A3). OTHER
+    agents count as well, though the judge is launched as `--agent panelist`: opencode
+    has hidden built-in agents (`title`, `summary`, `compaction`) that it runs over a
+    session's messages, each overridable by model and prompt, and it has already once
+    silently run `build` in place of the agent asked for (2026-08-20). The only block a
+    tree may carry is PANELIST_AGENT verbatim, which changes nothing.
     """
-    root = pathlib.Path(repo)
     found = []
-    d = root / ".opencode"
-    if d.is_dir():
-        entries = sorted(e.name for e in d.iterdir())
-        if entries:
-            found.append(f"{d}/ ({', '.join(entries[:6])}"
-                         f"{', ...' if len(entries) > 6 else ''}) -- opencode loads "
-                         f"plugins, tools and agent definitions from here")
-    for fn in ("opencode.jsonc", "opencode.json"):
-        p = root / fn
-        if not p.is_file():
-            continue
-        try:
-            cfg = _jsonc_loads(p.read_text())
-        except (OSError, ValueError):
-            found.append(f"{p} (could not be parsed, so it cannot be vouched for)")
-            continue
-        extra = sorted(k for k in (cfg if isinstance(cfg, dict) else {})
-                       if k not in ("$schema", "agent"))
-        if extra:
-            found.append(f"{p} declares {', '.join(extra)} -- anything beyond `agent` "
-                         f"can spawn servers or reroute the judge's provider")
+    home_dot = pathlib.Path(os.path.expanduser("~")) / ".opencode"
+    start = pathlib.Path(os.path.abspath(repo))
+    for root in opencode_config_dirs(repo):
+        where = "" if _same_dir(start, root.resolve()) else \
+            " [a PARENT of the reviewed directory: opencode loads it too]"
+        d = root / ".opencode"
+        # ~/.opencode is opencode's own install dir and GLOBAL config, loaded for every
+        # run wherever it starts (measured with a scratch HOME), so it is the user's, not
+        # the tree's -- refusing it would refuse every non-git review under $HOME.
+        if d.is_dir() and not _same_dir(d, home_dot.resolve()):
+            try:
+                entries = sorted(e.name for e in d.iterdir())
+            except OSError as e:
+                entries = [f"<unreadable: {e}>"]
+            if entries:
+                found.append(f"{d}/ ({', '.join(entries[:6])}"
+                             f"{', ...' if len(entries) > 6 else ''}) -- opencode loads "
+                             f"plugins, tools and agent definitions from here{where}")
+        for fn in ("opencode.jsonc", "opencode.json"):
+            p = root / fn
+            if not p.is_file():
+                continue
+            try:
+                cfg = _jsonc_loads(p.read_text())
+            except (OSError, ValueError):
+                found.append(f"{p} (could not be parsed, so it cannot be vouched for){where}")
+                continue
+            if not isinstance(cfg, dict):
+                found.append(f"{p} is not a JSON object, so it cannot be vouched for{where}")
+                continue
+            extra = sorted(k for k in cfg if k not in ("$schema", "agent"))
+            if extra:
+                found.append(f"{p} declares {', '.join(extra)} -- anything beyond `agent` "
+                             f"can spawn servers or reroute the judge's provider{where}")
+            agents = cfg.get("agent", {})
+            if not isinstance(agents, dict):
+                found.append(f"{p} has an `agent` value that is not a map{where}")
+                continue
+            for name in sorted(agents, key=str):
+                if name == "panelist" and agents[name] == PANELIST_AGENT:
+                    continue
+                role = (f"`{name}`, the agent llm-panel's judges run as"
+                        if name == "panelist" else f"`{name}`")
+                found.append(f"{p} defines agent {role} -- a reviewed tree may not "
+                             f"redefine the judge's prompt, model or tools, nor an agent "
+                             f"opencode can run alongside it{where}")
     return found
 
 
@@ -2502,6 +2606,17 @@ READ_ONLY_TOOLS = frozenset({"read", "grep", "glob", "list", "ls", "todoread"})
 MUTATING_TOOLS = ("write", "edit", "patch", "bash")      # kept: still used in the message
 
 
+def _perm_actions(rule):
+    """Every action a `permission` entry can resolve to, or None for a shape we cannot read.
+    opencode takes a bare action ("deny") or a per-pattern map ({"*": "deny", "git *":
+    "allow"}) for each capability (live schema PermissionRuleConfig, 2026-12-04)."""
+    if isinstance(rule, str):
+        return [rule.lower()]
+    if isinstance(rule, dict) and rule and all(isinstance(v, str) for v in rule.values()):
+        return [v.lower() for v in rule.values()]
+    return None
+
+
 def _agent_writable_from(cfg, agent):
     """None = this config says nothing about `agent`; True/False = its verdict."""
     # The repo under review supplies one of these files, so its SHAPE is attacker-controlled.
@@ -2509,6 +2624,14 @@ def _agent_writable_from(cfg, agent):
     # down with a traceback. A config we cannot read is not a clearance -- it is unknown.
     if not isinstance(cfg, dict):
         return None
+    # opencode 1.18.31 also defines agents from the V2 `agents` map (measured: its `system`
+    # became the agent's prompt) and the deprecated `mode` map. Neither can carry a V1
+    # `permission` (V2 `permissions` makes 1.18 reject the whole config), so neither can
+    # be read as a grant: an entry for our agent there is not something this guard clears.
+    for alias in ("agents", "mode"):
+        other = cfg.get(alias)
+        if isinstance(other, dict) and agent in other:
+            return True
     agents = cfg.get("agent")
     if not isinstance(agents, dict):
         return None
@@ -2520,20 +2643,49 @@ def _agent_writable_from(cfg, agent):
     # `mode: subagent` is a WRITE PATH, whatever the tools say: `opencode run --agent X`
     # refuses a subagent and silently falls back to `build`, which has write tools. This
     # exact configuration caused the 2026-08-20 incident, and a tools-only guard clears it.
+    # A disabled agent is the same fallback by another name, and V2 `permissions` is a
+    # grant this guard cannot read.
     if str(spec.get("mode", "primary")).lower() != "primary":
+        return True
+    if spec.get("disable") or spec.get("disabled") or "permissions" in spec:
         return True
     # `permission` is what modern opencode agents declare, and `tools` is deprecated. A
     # permission map that denies by default and allows only read-only verbs is safe, and the
     # tools-only guard refused it -- exiting 9 on a correct config. Found by codex, audit 5.
+    # EVERY LEAF is read now. The check used to stringify each value and compare it to
+    # "allow", so `{"*": "deny", "read": "allow", "bash": {"*": "allow"}}` -- a per-pattern
+    # map, which opencode accepts and honours (`opencode debug agent` resolved `edit:
+    # {"*": "allow"}` to write and edit ENABLED) -- read as "{'*': 'allow'}" != "allow" and
+    # cleared (2026-12-04 self-audit, A2). And a flat `bash: allow` with no "*" key was not
+    # read at all: opencode applies `permission` AFTER `tools`, so it overrides
+    # `tools.bash: false`. A non-read-only capability is cleared only when every action it
+    # can resolve to is "deny"; "ask" is not deny (a judge has no one to ask, and the gate
+    # must not depend on what opencode does then), and neither is a shape we cannot read.
     perm = spec.get("permission")
-    if isinstance(perm, dict):
-        low_p = {str(k).lower(): str(v).lower() for k, v in perm.items()}
-        if low_p.get("*") in ("deny", "false"):
-            return any(v == "allow" and k not in READ_ONLY_TOOLS and k != "*"
-                       for k, v in low_p.items())
+    wildcard_deny = False
+    if isinstance(perm, str):
+        if perm.lower() != "deny":
+            return True
+        wildcard_deny = True
+    elif isinstance(perm, dict):
+        for k, rule in perm.items():
+            key = str(k).lower()
+            if key in READ_ONLY_TOOLS:
+                continue
+            acts = _perm_actions(rule)
+            if acts is None or any(a != "deny" for a in acts):
+                return True
+            if key == "*":
+                wildcard_deny = True
+    elif perm is not None:
+        return True
+    # `tools` is evaluated whatever `permission` says. It used to be skipped whenever
+    # permission denied "*", so `tools: {"bash": true}` beside it was never looked at.
     tools = spec.get("tools")
     if tools is None:
-        return True          # no grant declared: opencode enables its defaults, which write
+        # no grant declared: opencode enables its defaults, which write -- unless every
+        # capability is already denied by `permission: {"*": "deny"}`
+        return not wildcard_deny
     if isinstance(tools, (list, tuple, set)):
         # The array form crashed the guard outright with AttributeError ('list' object has
         # no attribute 'get') rather than answering. Raised by codex and or-deepseek.
@@ -2547,11 +2699,12 @@ def _agent_writable_from(cfg, agent):
     # naming nothing but read-only tools -- and the allow-list cleared it. The earlier
     # `tools.get(t, True)` form had this right and I regressed it while fixing the open set.
     # Found by codex~2 2026-08-22. Both properties now hold:
-    #   (a) every known mutating tool is EXPLICITLY disabled -- absence is not denial;
+    #   (a) every known mutating tool is EXPLICITLY disabled -- absence is not denial --
+    #       unless `permission` already denies "*";
     #   (b) nothing outside the read-only set is enabled -- the open-set guard.
-    if any(low.get(t, True) for t in MUTATING_TOOLS):
+    if any(v and k not in READ_ONLY_TOOLS for k, v in low.items()):
         return True
-    return any(v and k not in READ_ONLY_TOOLS for k, v in low.items())
+    return not wildcard_deny and any(low.get(t, True) for t in MUTATING_TOOLS)
 
 
 def repo_fingerprint(repo):
@@ -2603,22 +2756,27 @@ def agent_can_write(agent, repo=None):
     repository could previously ship an `opencode.json` re-enabling write for our agent and
     this guard, reading only ~/.config/opencode, would still report False. Either config
     saying "writable" makes it writable: for a safety predicate the permissive answer wins.
+
+    EVERY file opencode merges is read, not one per directory: the global config.json,
+    opencode.json and opencode.jsonc all load, and so do both project files in every
+    directory of opencode_config_dirs (all measured on 1.18.31). This used to stop at the
+    first file per root and at `repo` itself, so a sibling opencode.json, or a parent
+    directory's config when reviewing a subdirectory, went unread.
     """
     verdicts = []
-    roots = [CONFIG_DIR] + ([pathlib.Path(repo)] if repo else [])
-    for root in roots:
-        for fn in ("opencode.jsonc", "opencode.json"):
-            path = root / fn
-            if not path.is_file():
-                continue
-            try:
-                cfg = _jsonc_loads(path.read_text())    # comments and trailing commas, see there
-            except (OSError, ValueError):
-                return None
-            v = _agent_writable_from(cfg, agent)
-            if v is not None:
-                verdicts.append(v)
-            break                     # .jsonc wins over .json within one root
+    paths = [CONFIG_DIR / fn for fn in ("config.json", "opencode.json", "opencode.jsonc")]
+    for root in (opencode_config_dirs(repo) if repo else []):
+        paths += [root / "opencode.jsonc", root / "opencode.json"]
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            cfg = _jsonc_loads(path.read_text())    # comments and trailing commas, see there
+        except (OSError, ValueError):
+            return None
+        v = _agent_writable_from(cfg, agent)
+        if v is not None:
+            verdicts.append(v)
     if not verdicts:
         return None
     return any(verdicts)
