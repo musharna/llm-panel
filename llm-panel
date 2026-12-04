@@ -460,6 +460,40 @@ def scrubbed_env(kind, base=None, model=None):
     return {k: v for k, v in src.items() if k in keep or k.startswith(ENV_ALLOW_PREFIXES)}
 
 
+# EVERY exit cleanup goes through on_exit, never atexit.register directly. _exit_now leaves
+# by os._exit -- it must not join a judge thread stuck in an HTTP read -- and os._exit skips
+# atexit, so it ran the handlers through `atexit._run_exitfuncs`, a private CPython API that
+# also ran and cleared every OTHER atexit handler in the process. Now _exit_now runs this
+# registry itself. Found by the 2026-12-04 interrupt-gap review.
+_CLEANUPS = []             # [fn, args, ran], in registration order
+
+
+def on_exit(fn, *args):
+    """Run fn(*args) once when llm-panel exits: at a normal exit through atexit, or from
+    _exit_now through run_cleanups(), whichever comes first."""
+    entry = [fn, args, False]
+    _CLEANUPS.append(entry)
+    atexit.register(_run_cleanup, entry)
+
+
+def _run_cleanup(entry):
+    if entry[2]:
+        return
+    entry[2] = True                # before the call: a cleanup that raises is not retried
+    try:
+        entry[0](*entry[1])
+    except Exception:              # noqa: BLE001 -- as atexit does: say so, run the rest
+        sys.stderr.write(f"llm-panel: exit cleanup "
+                         f"{getattr(entry[0], '__name__', entry[0])} failed:\n")
+        traceback.print_exc()
+
+
+def run_cleanups():
+    """Every registered cleanup not yet run, newest first -- atexit's order."""
+    for entry in reversed(list(_CLEANUPS)):
+        _run_cleanup(entry)
+
+
 _CHILDREN = set()          # live judge processes, each the leader of its own process group
 
 
@@ -1890,7 +1924,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                 # only that.
                 import tempfile as _tfi
                 d = pathlib.Path(_tfi.mkdtemp(prefix="llm-panel-img-"))
-                atexit.register(shutil.rmtree, d, True)
+                on_exit(shutil.rmtree, d, True)
                 copies = []
                 try:
                     for n, i in enumerate(images):
@@ -2904,12 +2938,28 @@ def cost_note(meta):
     return ", ".join(bits)
 
 
+def _write_whole(path, text):
+    """Write `path` through a temp file and a rename: no reader, and no second interrupt,
+    ever sees half of it. A Ctrl-C landing mid-`write_text` left a truncated panel.md."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _write_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
-                       rebuts=None, letters=None):
+                       rebuts=None, letters=None, synth=None):
     """A Ctrl-C panel still leaves a readable run: what landed, and who never answered.
 
     `phase` is where the interrupt landed. Past round one every round-one answer is kept,
-    plus each rebuttal that finished (`rebuts`, lettered by `letters`)."""
+    plus each rebuttal that finished (`rebuts`, lettered by `letters`) and a finished
+    synthesis (`synth`)."""
     for j in judges:
         if j not in results:
             results[j] = result(j, "harness",
@@ -2919,7 +2969,8 @@ def _write_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
             "never answered; the panel is not a panel." if phase == "round 1" else
             f"**INTERRUPTED** during the {phase}. Round one is complete below"
             + (f"; {len(rebuts)} rebuttal(s) had landed and are kept"
-               if a.rebut else "") + "; nothing later ran.")
+               if a.rebut else "")
+            + ("; the synthesis finished and is kept" if synth else "") + "; nothing later ran.")
     lines = [f"# Panel — {now()}", "", head, "",
              f"Judges: {', '.join(judges)}", ""]
     lines += summary_table(judges, results) + ["", "## Question", "", a.prompt, ""]
@@ -2932,8 +2983,12 @@ def _write_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
         for j, r in rebuts.items():
             lines += [f"\n### {j} (Reviewer {letters.get(j, '?')}) responds — "
                       f"{r['status']}, {r['secs']}s", "", r["text"] or "", ""]
-    (rundir / "panel.md").write_text(terminal_safe("\n".join(lines)))
-    (rundir / "run.json").write_text(json.dumps({
+    if synth:
+        lines += [f"\n---\n\n## Synthesis (by `{a.synthesize}`)", "",
+                  synth["text"] if synth["status"] == "ok"
+                  else f"**SYNTHESIS FAILED ({synth['status']})** — {synth['text']}"]
+    _write_whole(rundir / "panel.md", terminal_safe("\n".join(lines)))
+    _write_whole(rundir / "run.json", json.dumps({
         "stamp": stamp, "when": now(), "repo": repo, "thread": a.thread,
         "effort": a.effort, "rebut": bool(a.rebut), "synthesize": a.synthesize,
         "images": [str(pathlib.Path(i).resolve()) for i in (a.image or [])],
@@ -2942,12 +2997,12 @@ def _write_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
         "judges": [_judge_record(j, results[j], rundir) for j in judges],
         "phases": {"rebuttal": ({j: _phase_record(r) for j, r in rebuts.items()}
                                 if rebuts else None),
-                   "synthesis": None},
+                   "synthesis": _phase_record(synth) if synth else None},
     }, indent=1))
 
 
 def _exit_now(code):
-    """Run the atexit cleanups, then exit WITHOUT joining worker threads.
+    """Run the exit cleanups (see on_exit), then exit WITHOUT joining worker threads.
 
     A judge thread blocked in an HTTP read (ollama, the vision transport) cannot be killed
     the way a child process group can, and the interpreter joins every executor thread
@@ -2955,7 +3010,7 @@ def _exit_now(code):
     of a 30 s --timeout AFTER the report was written (900 s by default). Once the report
     is on disk nothing those threads could still do is wanted. Found by the 2026-12-04
     self-audit."""
-    atexit._run_exitfuncs()            # material cleanup, kill_children, ephemeral state
+    run_cleanups()                     # material cleanup, kill_children, ephemeral state
     for _f in (sys.stdout, sys.stderr):
         try:
             _f.flush()
@@ -2965,7 +3020,7 @@ def _exit_now(code):
 
 
 def _exit_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
-                      rebuts=None, letters=None):
+                      rebuts=None, letters=None, synth=None):
     """THE interrupt path, for every phase: kill the judges, write what landed, exit 130.
 
     Only round one had one. A Ctrl-C in the rebuttal round sat in the `with` executor's
@@ -2974,7 +3029,7 @@ def _exit_interrupted(rundir, judges, results, a, stamp, repo, phase="round 1",
     for _s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(_s, signal.SIG_IGN)        # a second Ctrl-C must not cut the write
     kill_children()
-    _write_interrupted(rundir, judges, results, a, stamp, repo, phase, rebuts, letters)
+    _write_interrupted(rundir, judges, results, a, stamp, repo, phase, rebuts, letters, synth)
     kept = sum(1 for r in results.values() if r["status"] == "ok")
     sys.stderr.write(f"\nllm-panel: interrupted"
                      + (f" during the {phase}" if phase != "round 1" else "")
@@ -3716,7 +3771,7 @@ def main():
             sys.stderr.write(f"llm-panel: the usual fallback is also inside the reviewed "
                              f"tree; using {STATE}\n")
             # A per-run temp dir gets its own credential copies; do not leave them behind.
-            atexit.register(lambda s=STATE: shutil.rmtree(s / "state", ignore_errors=True))
+            on_exit(lambda s=STATE: shutil.rmtree(s / "state", ignore_errors=True))
             if cache_is_inside(STATE, repo):
                 # `--cwd /` puts even the temp dir inside the reviewed tree.
                 die(f"no cache location outside the reviewed tree {repo}; set XDG_CACHE_HOME "
@@ -4016,8 +4071,8 @@ def main():
             f"XDG_CACHE_HOME at somewhere writable.")
     # Whatever ends this process -- sys.exit, an exception, Ctrl-C -- the reviewed tree is
     # left as it was found and no judge keeps running on quota after we are gone.
-    atexit.register(_cleanup_material, repo)
-    atexit.register(kill_children)
+    on_exit(_cleanup_material, repo)
+    on_exit(kill_children)
     # atexit runs on sys.exit, not on a signal's default action: a `kill`, a `timeout`
     # wrapper or a cancelled job used to end the process with the material still in the
     # reviewed tree and every judge child still running on quota. Route both through the
@@ -4136,8 +4191,31 @@ def main():
                 except Exception:              # noqa: BLE001 -- keeping what landed
                     pass
         _exit_interrupted(rundir, judges, results, a, stamp, repo)
-    ex.shutdown(wait=True)
+    # ONE interrupt handler from the end of round one until the report is on disk. Only
+    # round one, the rebuttal round and the synthesis call had one, so a Ctrl-C or SIGTERM
+    # landing BETWEEN them, or while the report was assembled and written, left through
+    # Python's default KeyboardInterrupt: a traceback, no report, and death by SIGINT instead
+    # of the documented 130. `at` says where the run is and what has landed. Found by the
+    # 2026-12-04 interrupt-gap review.
+    at = {"phase": "report assembly after round one"}
+    try:
+        ex.shutdown(wait=True)
+        _after_round_one(a, judges, results, repo, rundir, stamp, sessions, _fp_before, at)
+    except KeyboardInterrupt:
+        if at.get("written"):
+            # The full report is on disk; an "interrupted" rewrite would only lose from it.
+            kill_children()
+            sys.stderr.write(f"\nllm-panel: interrupted after the panel was written to "
+                             f"{rundir}\n")
+            _exit_now(130)
+        _exit_interrupted(rundir, judges, results, a, stamp, repo, at["phase"],
+                          dict(at.get("rebuts") or {}), at.get("letters"), at.get("synth"))
 
+
+def _after_round_one(a, judges, results, repo, rundir, stamp, sessions, _fp_before, at):
+    """main() from the end of round one: the report, the optional rebuttal round and
+    synthesis, and the exit code. Keeps `at` current for main's interrupt handler: the
+    phase the run is in, and the rebuttals and synthesis that have landed."""
     hdr = f"# Panel — {now()}"
     if a.thread:
         alive = [j for j in judges if carries_memory(ROSTER[j][0], sessions[j], repo)]
@@ -4188,14 +4266,13 @@ def main():
         # judge shifted every later letter and a renderer attributed each `B<n>` to the
         # WRONG judge -- silently, with both maps internally consistent. Raised by codex
         # and opus. Two constructions of one fact is the defect; returning it is the fix.
-        _landed = {}
-        try:
-            rlines, rebut_results, rebut_letters = run_rebuttals(
-                judges, results, a.prompt, repo, a.timeout,
-                a.agent, rundir, sys.stderr.write, a.live, a.effort, a.image, _landed)
-        except KeyboardInterrupt:
-            _exit_interrupted(rundir, judges, results, a, stamp, repo, "rebuttal round",
-                              dict(_landed.get("rebuts") or {}), _landed.get("letters"))
+        # `at` is run_rebuttals' progress dict, so an interrupt mid-round keeps what landed.
+        at["phase"] = "rebuttal round"
+        rlines, rebut_results, rebut_letters = run_rebuttals(
+            judges, results, a.prompt, repo, a.timeout,
+            a.agent, rundir, sys.stderr.write, a.live, a.effort, a.image, at)
+        at.update(phase="report assembly after the rebuttal round", rebuts=rebut_results,
+                  letters=rebut_letters)
         lines += rlines
 
     synth_result = None
@@ -4215,13 +4292,11 @@ def main():
             # cannot receive images" for a judge that never needed to see one.
             # NOT shared: `sp` names every judge and quotes its review in full. If it is
             # too large for a CLI synthesizer the run says so; it does not leak.
-            try:
-                s = ask(a.synthesize, sp, repo, a.timeout, a.agent, None, a.keep_alive,
-                        1, None, a.effort, None, None, None, False)
-            except KeyboardInterrupt:
-                _exit_interrupted(rundir, judges, results, a, stamp, repo, "synthesis",
-                                  rebut_results, rebut_letters)
+            at["phase"] = "synthesis"
+            s = ask(a.synthesize, sp, repo, a.timeout, a.agent, None, a.keep_alive,
+                    1, None, a.effort, None, None, None, False)
             synth_result = s          # its spend counts too; it was never accumulated
+            at.update(phase="report assembly after the synthesis", synth=s)
             lines += [f"\n---\n\n## Synthesis (by `{a.synthesize}`)", "",
                       s["text"] if s["status"] == "ok"
                       else f"**SYNTHESIS FAILED ({s['status']})** — {s['text']}"]
@@ -4298,6 +4373,7 @@ def main():
     # Every route out of here -- panel.md, stdout, --save-here -- carries the question, which
     # with --diff is the reviewed repo's bytes. See terminal_safe.
     doc = terminal_safe("\n".join(lines))
+    at["phase"] = "final report write"
     saved = save_report(rundir / "panel.md", doc)
     # Machine-readable sibling of panel.md. Anything that wants to RENDER a run should read
     # this rather than re-parse the prose: status, cost and timing are already structured
@@ -4332,6 +4408,7 @@ def main():
             "synthesis": (_phase_record(synth_result) if synth_result is not None else None),
         },
     }, indent=1))
+    at["written"] = True          # from here an interrupt leaves the report as it is
     # The material lived in the reviewed tree because that is the only place a judge's read
     # tool reaches. It does not stay there -- and the atexit hook covers every other exit.
     _cleanup_material(repo)

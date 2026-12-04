@@ -1612,9 +1612,10 @@ with section("22.6 no prompt -> 'no prompt given', before any transport or agent
           "not on PATH" in _r.stderr or "not verified read-only" in _r.stderr, False)
 
 with section("22.7 the reviewed tree is cleaned on EVERY exit, and Ctrl-C keeps what landed"):
-    check("material cleanup is registered with atexit",
-          "atexit.register(_cleanup_material, repo)" in _src22, True)
-    check("live judge groups are killed at exit", "atexit.register(kill_children)" in _src22, True)
+    # on_exit, not atexit.register, since section 34: it also covers _exit_now's os._exit.
+    check("material cleanup is registered for every exit",
+          "on_exit(_cleanup_material, repo)" in _src22, True)
+    check("live judge groups are killed at exit", "on_exit(kill_children)" in _src22, True)
     check("round one catches KeyboardInterrupt and writes the run",
           "except KeyboardInterrupt:" in _src22 and "_write_interrupted(rundir" in _src22, True)
     check("the executor is no longer a with-block that waits out --timeout",
@@ -3239,6 +3240,221 @@ with section("32.2 an auto-rejected permission is our config, not the provider")
     # Positive control: a provider's own 'length' stop with no permission line is unchanged.
     check("32.2 positive: finish 'length' alone is still unavailable",
           _ask_stub(_LENGTH)["status"], "unavailable")
+
+
+# --- 34. interrupt gaps (2026-12-04) ---
+# Every control below was run against c183dfa first and failed for the reason it states.
+import signal as _sig34, time as _time34, types as _types34  # noqa: E402
+_src34 = SRC.read_text()
+_d34 = pathlib.Path(_tf26.mkdtemp(prefix="ctl34-"))
+_ax30.register(_sh30.rmtree, _d34, True)
+
+with section("34.1 _exit_now runs llm-panel's own cleanup registry, not a private CPython API"):
+    # `_exit_now` called `atexit._run_exitfuncs()`: private CPython API, and it ran and
+    # CLEARED every atexit handler in the process, not only llm-panel's. On c183dfa the call
+    # is there, three cleanups register with atexit directly, and `lp.on_exit` does not
+    # exist (the probe below dies with AttributeError, exit 1).
+    check("34.1 the source no longer calls atexit's private runner",
+          bool(re.search(r"\b_run_exitfuncs\s*\(", _src34)), False)
+    check("34.1 every cleanup registers through on_exit (one atexit.register, inside it)",
+          _src34.count("atexit.register("), 1)
+    _log34 = _d34 / "cleanups.log"
+    _probe = _sp26.run([sys.executable, "-c", (
+        "import atexit, importlib.machinery as m, importlib.util as u, sys\n"
+        "s = u.spec_from_loader('lp', m.SourceFileLoader('lp', sys.argv[1]))\n"
+        "lp = u.module_from_spec(s); sys.argv[1:] = [sys.argv[2], '--help-noop']\n"
+        "try:\n    s.loader.exec_module(lp)\nexcept SystemExit:\n    pass\n"
+        "log = open(sys.argv[1], 'a', buffering=1)\n"
+        "atexit.register(log.write, 'foreign\\n')\n"
+        "lp.on_exit(log.write, 'mine\\n')\n"
+        "lp.on_exit(lambda: 1 / 0)\n"
+        "lp.run_cleanups()\n"
+        "lp._exit_now(130)\n"), str(SRC), str(_log34)],
+        capture_output=True, text=True, timeout=60)
+    check("34.1 _exit_now: exit 130, each llm-panel cleanup ran ONCE, no foreign handler ran",
+          (_probe.returncode, _log34.read_text() if _log34.exists() else None), (130, "mine\n"))
+    check("34.1 a cleanup that raises is reported, and the others still run",
+          "ZeroDivisionError" in _probe.stderr, True)
+    # POSITIVE, end to end: the interrupt path still cleans up. A 50 KB prompt spills into
+    # the reviewed tree (round one and the rebuttal); cxslow hangs in the rebuttal round.
+    _r34 = _repo26()
+    _pf = _d34 / "big-prompt.md"; _pf.write_text("review this\n" + "x" * 50_000)
+    _c = _d34 / "c1"; _c.mkdir()
+    (_c / "pids").write_text("")
+    _p = _sp26.Popen([sys.executable, str(SRC), "--judges", "cx1,cxslow", "--rebut",
+                      "--timeout", "60", "-f", str(_pf), "--cwd", str(_r34)],
+                     env=_env30(_c), stdout=_sp26.PIPE, stderr=_sp26.PIPE, text=True,
+                     preexec_fn=lambda: _sig30.signal(_sig30.SIGINT, _sig30.SIG_DFL))
+    for _ in range(400):
+        if (_c / "pids").read_text().strip():
+            break
+        _time34.sleep(0.05)
+    _time34.sleep(0.5)
+    _mat34 = _r34 / lp.MATERIAL_DIRNAME
+    _spilled = sorted(x.name for x in _mat34.glob("material-*")) if _mat34.is_dir() else []
+    _p.send_signal(_sig30.SIGINT)
+    try:
+        _p.communicate(timeout=15)
+    except _sp26.TimeoutExpired:
+        _p.kill(); _p.communicate()
+    _alive = [int(x) for x in (_c / "pids").read_text().split() if _alive30(int(x))]
+    for _pid in _alive:
+        _os26.kill(_pid, _sig30.SIGKILL)
+    check("34.1 positive: the material was spilled into the tree before the interrupt",
+          bool(_spilled), True)
+    check("34.1 positive: interrupted -> exit 130, the hanging judge killed, material removed",
+          (_p.returncode, _alive, sorted(_mat34.glob("material-*")) if _mat34.is_dir() else []),
+          (130, [], []))
+
+# A real SIGINT/SIGTERM, delivered by the process to itself at an exact phase boundary. No
+# test hook in llm-panel: a wrapper loads it and wraps one function (or stderr) that runs
+# exactly at the boundary, then calls the real main() against the section-30 stubs.
+_WRAP34 = _d34 / "wrap.py"
+_WRAP34.write_text(r"""
+import importlib.machinery, importlib.util, os, signal, sys, time
+src, where, sig, mark, rest = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+spec = importlib.util.spec_from_loader("lp", importlib.machinery.SourceFileLoader("lp", src))
+lp = importlib.util.module_from_spec(spec)
+sys.argv = ["llm-panel", "--help-noop"]
+try:
+    spec.loader.exec_module(lp)
+except SystemExit:
+    pass
+def fire():
+    with open(mark, "w") as f:
+        f.write(repr(time.time()))
+    os.kill(os.getpid(), getattr(signal, sig))
+def after(name, when=lambda *a: True):
+    real = getattr(lp, name)
+    def wrapped(*a, **k):
+        r = real(*a, **k)
+        if when(*a):
+            fire()
+        return r
+    setattr(lp, name, wrapped)
+if where == "after-round-one":        # consensus_view runs once, right after round one
+    after("consensus_view")
+elif where == "after-rebuttal":       # the line announcing the synthesizer
+    class Err:
+        def __init__(self, f):
+            self.f = f
+        def write(self, t):
+            n = self.f.write(t)
+            if "synthesizing with" in t:
+                fire()
+            return n
+        def __getattr__(self, k):
+            return getattr(self.f, k)
+    sys.stderr = Err(sys.stderr)
+elif where == "final-write":          # panel.md written, run.json not yet
+    after("save_report", lambda path, text: path.name == "panel.md")
+elif where == "after-written":        # both written; the tree-change check runs next
+    after("fingerprint_delta")
+sys.argv = ["llm-panel", *rest]
+lp.main()
+""")
+
+
+def _between34(where, sig, args, tag):
+    """(rc, seconds from the signal to exit, run dir or None, panel.md text, run.json)."""
+    c = _d34 / tag; c.mkdir()
+    (c / "pids").write_text("")
+    mark = c / "fired"
+    p = _sp26.run([sys.executable, str(_WRAP34), str(SRC), where, sig.name, str(mark),
+                   *args, "--cwd", str(_repo26())], env=_env30(c), capture_output=True,
+                  text=True, timeout=60,
+                  preexec_fn=lambda: _sig30.signal(_sig30.SIGINT, _sig30.SIG_DFL))
+    t_exit = _time34.time()
+    secs = t_exit - float(mark.read_text()) if mark.exists() else None
+    runs = sorted(c.glob("llm-panel/runs/*/*"))
+    rd = runs[-1] if runs else None
+    pm = (rd / "panel.md").read_text() if rd and (rd / "panel.md").is_file() else ""
+    if VERBOSE:
+        print(f"    [{where}/{sig.name}: rc {p.returncode}, "
+              f"{'n/a' if secs is None else f'{secs * 1000:.0f} ms'} signal->exit]")
+    return p.returncode, secs, rd, pm, _runjson30(rd)
+
+
+with section("34.2 an interrupt BETWEEN phases writes what landed and exits 130"):
+    # Only round one, the rebuttal round and the synthesis call caught KeyboardInterrupt. A
+    # Ctrl-C or SIGTERM landing between them, or while the report was assembled and written,
+    # left through Python's default handler: a traceback, killed by SIGINT (rc -2), with no
+    # run.json (and, before the final write, no panel.md). Every case below is -2 on c183dfa.
+    _rc, _s, _rd, _pm, _rj = _between34("after-round-one", _sig30.SIGTERM,
+                                        ["--judges", "cx1,cx2", "--rebut", "q"], "g1")
+    check("34.2 after round one (SIGTERM): exit 130", _rc, 130)
+    check("34.2 after round one: the report says where, and keeps both answers",
+          ("INTERRUPTED** during the report assembly after round one" in _pm,
+           "## cx1" in _pm and "## cx2" in _pm,
+           _rj.get("interrupted_phase"), (_rj.get("phases") or {}).get("rebuttal", "missing")),
+          (True, True, "report assembly after round one", None))
+    _rc, _s, _rd, _pm, _rj = _between34(
+        "after-rebuttal", _sig30.SIGINT,
+        ["--judges", "cx1,cx2", "--rebut", "--synthesize", "cx1", "q"], "g2")
+    check("34.2 between rebuttal and synthesis (SIGINT): exit 130", _rc, 130)
+    check("34.2 between rebuttal and synthesis: both rebuttals kept, no synthesis",
+          (_rj.get("interrupted_phase"),
+           sorted((_rj.get("phases") or {}).get("rebuttal") or {}),
+           (_rj.get("phases") or {}).get("synthesis", "missing"),
+           "2 rebuttal(s) had landed" in _pm),
+          ("report assembly after the rebuttal round", ["cx1", "cx2"], None, True))
+    _rc, _s, _rd, _pm, _rj = _between34(
+        "final-write", _sig30.SIGINT, ["--judges", "cx1,cx2", "--synthesize", "cx2", "q"], "g3")
+    check("34.2 between panel.md and run.json: exit 130", _rc, 130)
+    check("34.2 between panel.md and run.json: both rewritten as interrupted, synthesis kept",
+          (_rj.get("interrupted_phase"),
+           ((_rj.get("phases") or {}).get("synthesis") or {}).get("status"),
+           "## Synthesis (by `cx2`)" in _pm and "the synthesis finished and is kept" in _pm),
+          ("final report write", "ok", True))
+    check(f"34.2 exits within 5 s of the signal (took {_s if _s is None else round(_s, 2)}s)",
+          _s is not None and _s < 5, True)
+    _rc, _s, _rd, _pm, _rj = _between34(
+        "after-written", _sig30.SIGINT, ["--judges", "cx1,cx2", "q"], "g4")
+    check("34.2 after the report is written: exit 130, the full report left as it was",
+          (_rc, "INTERRUPTED" in _pm, "### Cost" in _pm, "interrupted" in _rj),
+          (130, False, True, False))
+    # POSITIVE: the same wrapper with no injection runs the panel to completion, exit 0.
+    _rc, _s, _rd, _pm, _rj = _between34(
+        "nowhere", _sig30.SIGINT, ["--judges", "cx1,cx2", "--rebut", "--synthesize", "cx1",
+                                   "q"], "g5")
+    check("34.2 positive: uninjected, the wrapper's run completes (exit 0, full report)",
+          (_rc, _s, "## Synthesis" in _pm and "### Cost" in _pm, "interrupted" in _rj),
+          (0, None, True, False))
+
+with section("34.3 an interrupted-report write cut midway cannot leave half a panel.md"):
+    # `_write_interrupted` wrote panel.md and run.json in place, so a write cut midway (a
+    # second signal before the handler ignores them, a SIGKILL) left a truncated file, or
+    # truncated the COMPLETE panel.md an interrupt in the final write had already produced.
+    # Simulated: every write_text writes half its text, then raises. On c183dfa panel.md is
+    # left as the first half of the interrupted report.
+    _rd = _d34 / "atomic"; _rd.mkdir()
+    (_rd / "panel.md").write_text("COMPLETE REPORT\n")
+    _a34 = _types34.SimpleNamespace(prompt="q", thread=None, effort=None, rebut=False,
+                                    synthesize=None, image=None)
+    _real34 = pathlib.Path.write_text
+
+    def _half34(self, data, *a, **k):
+        _real34(self, data[: len(data) // 2], *a, **k)
+        raise KeyboardInterrupt
+
+    pathlib.Path.write_text = _half34
+    try:
+        try:
+            lp._write_interrupted(_rd, ["codex"], {}, _a34, "s", str(_d34), "synthesis")
+        except KeyboardInterrupt:
+            pass
+    finally:
+        pathlib.Path.write_text = _real34
+    check("34.3 panel.md is untouched by the cut write", (_rd / "panel.md").read_text(),
+          "COMPLETE REPORT\n")
+    check("34.3 and no temp file is left behind", sorted(x.name for x in _rd.iterdir()),
+          ["panel.md"])
+    # POSITIVE: an uncut write replaces it whole, and run.json parses.
+    lp._write_interrupted(_rd, ["codex"], {}, _a34, "s", str(_d34), "synthesis")
+    check("34.3 positive: an uncut write lands the whole report and a parseable run.json",
+          ("INTERRUPTED** during the synthesis" in (_rd / "panel.md").read_text(),
+           _runjson30(_rd).get("interrupted_phase"), sorted(x.name for x in _rd.iterdir())),
+          (True, "synthesis", ["panel.md", "run.json"]))
 
 
 print(f"\nFAILED ({len(FAILED)} of {COUNT} failing)" if FAILED else f"\nall {COUNT} controls green")
