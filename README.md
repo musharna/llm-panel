@@ -51,6 +51,7 @@ reported as `harness`:
 ![rebuttal round: positions grouped by the finding being argued about](https://raw.githubusercontent.com/musharna/llm-panel/main/docs/rebuttal.png)
 
 **Contents:** [What's here](#whats-here) · [Beside the review bots](#beside-the-review-bots) ·
+[Beside LLM Council](#beside-llm-council) ·
 [Install](#install) ·
 [Configure your roster](#configure-your-roster) · [Using it](#using-it) ·
 [What it actually catches](#what-it-actually-catches) ·
@@ -88,6 +89,26 @@ The difference is not that the panel is better — on the numbers above it is no
 it shows you everything the models said and tells you how much they miss. A filter that
 "validates each suggestion" is one more opinion, and the one most likely to drop a minority
 finding. Verified 2026-09-06 from each vendor's own pages.
+
+### Beside LLM Council
+
+[karpathy/llm-council](https://github.com/karpathy/llm-council) is the best-known tool for
+putting several models' answers side by side. It is a local chat web app: every model
+answers, each ranks the others' anonymized answers, and a chairman model writes one final
+answer. llm-panel differs in what it is for and how it runs:
+
+| | llm-council | llm-panel |
+| --- | --- | --- |
+| question | chat, text only | a question about your repo; judges read the working tree, `--diff`, `--image` |
+| second round | each model ranks the others | each judge defends or withdraws findings (`--rebut`) |
+| single answer | always, from a chairman | only with `--synthesize`; the default is every answer in full |
+| models | OpenRouter, paid credits | `codex`, `claude` (subscriptions), `opencode` (OpenRouter, HuggingFace), `ollama` (local) |
+| runs as | FastAPI + React app | CLI, GitHub Action, one HTML page per run |
+| upkeep | "not going to support it" (README); no license file | maintained, MIT |
+
+For a chat-style second opinion, LLM Council is simpler. For reading several models on
+code, with the run kept on disk, llm-panel. Checked 2026-12-07 against llm-council's
+README and `backend/council.py`.
 
 ## Install
 
