@@ -1394,11 +1394,13 @@ def run_agy(tree, writable, model, prompt, timeout, roots, masks=()):
             fds.append(os.open(p if p.is_file() else os.devnull, os.O_RDONLY))
         box = agy_box_args(tree, writable, os.path.realpath(exe), roots, fds, masks)
         # Through a file descriptor: a tree with thousands of masked files would not fit argv.
-        argfd = os.memfd_create("llm-panel-bwrap", 0)
-        fds.append(argfd)
-        with open(os.dup(argfd), "wb") as fh:
+        # Not os.memfd_create: uv's standalone CPython builds do not have it.
+        import tempfile as _tfb
+        with _tfb.TemporaryFile() as fh:
             fh.write(b"".join(os.fsencode(x) + b"\0" for x in box))
-        os.lseek(argfd, 0, os.SEEK_SET)
+            fh.seek(0)
+            argfd = os.dup(fh.fileno())
+        fds.append(argfd)
         cmd = ["bwrap", "--args", str(argfd), "--", "/opt/agy/agy", "--sandbox",
                "--settings", agy_settings(writable), "--model", model,
                "--output-format", "json", "-p", prompt]
