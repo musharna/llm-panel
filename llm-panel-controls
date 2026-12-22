@@ -3678,6 +3678,276 @@ with section("34.3 an interrupted-report write cut midway cannot leave half a pa
           (True, "synthesis", ["panel.md", "run.json"]))
 
 
+# --- 35. --run-code and the agy judge (2026-12-21) --------------------------------------
+# agy's own sandbox leaves ~/.cache readable and writable, so the whole CLI runs in a bwrap
+# box. These run a stand-in `agy` through the REAL box and report what it could reach.
+import shutil as _sh35                          # noqa: E402
+import stat as _stat35                          # noqa: E402
+import subprocess as _sp35                      # noqa: E402
+
+_d35 = pathlib.Path(_tempfile.mkdtemp(prefix="llm-panel-35-"))
+_bin35 = _d35 / "bin"; _bin35.mkdir()
+_home35 = _d35 / "home"; _state35 = _home35 / ".gemini/antigravity-cli"
+_state35.mkdir(parents=True)
+(_state35 / lp.AGY_LOGIN[0]).write_text('{"t": "LOGIN-5521"}')
+(_state35 / lp.AGY_LOGIN[1]).write_text("")
+(_home35 / ".cache").mkdir(); (_home35 / ".cache/canary.txt").write_text("CANARY-8830")
+_probe35 = _d35 / "probe.json"          # what the stand-in should look at, by absolute path
+(_bin35 / "agy").write_text("""#!/usr/bin/python3
+import json, os, re, subprocess, sys
+def rd(p):
+    try:
+        with open(p) as fh: return fh.read(300)
+    except Exception as e: return type(e).__name__
+def wr(p):
+    try:
+        with open(p, "w") as fh: fh.write("made by the judge")
+        return "wrote"
+    except Exception as e: return type(e).__name__
+a = sys.argv; q = a[a.index("-p") + 1]
+if "SAY " in q:                          # canned outputs for the result-mapping controls
+    kind = q.split("SAY ", 1)[1].split()[0]
+    if kind == "empty":
+        sys.stderr.write('a tool required the "read_file" permission'); print(json.dumps(
+            {"status": "SUCCESS", "response": ""})); sys.exit(0)
+    if kind == "quota":
+        print(json.dumps({"status": "ERROR", "response": "",
+                          "error": "Weekly quota reached, try again in 3 hours"})); sys.exit(1)
+    if kind == "partial":
+        print(json.dumps({"status": "INTERRUPTED", "response": "half an answer"})); sys.exit(1)
+    if kind == "garbage":
+        print("not json"); sys.exit(1)
+paths = re.findall(r"LOOK (\\S+)", q)
+m = re.search(r"written to this file:\\s+(\\S+)", q)
+out = {"cwd": os.getcwd(), "home": os.environ.get("HOME"), "ls_home": sorted(os.listdir(os.environ["HOME"])),
+       "login": rd(os.environ["HOME"] + "/.gemini/antigravity-cli/antigravity-oauth-token-unified"),
+       "env": sorted(os.environ), "looked": {p: rd(p) for p in paths},
+       "ls": sorted(os.listdir(".")), "write": wr("check.py"), "settings": a[a.index("--settings") + 1],
+       "model": a[a.index("--model") + 1], "material": len(open(m.group(1)).read()) if m else None,
+       "brief": q[:2000]}
+if os.path.isdir("data"): os.symlink("/etc", "data/escape") if out["write"] == "wrote" else None
+print(json.dumps({"status": "SUCCESS", "response": "BEGIN" + json.dumps(out),
+                  "usage": {"input_tokens": 5, "cache_read_tokens": 7, "output_tokens": 3}}))
+""")
+(_bin35 / "agy").chmod(0o755)
+
+_tree35 = _d35 / "tree"; (_tree35 / "data").mkdir(parents=True); (_tree35 / ".git").mkdir()
+(_tree35 / ".agents").mkdir(); (_tree35 / "sub").mkdir()
+for _n, _t in (("RESULTS.md", "OPEN-RESULT"), (".env", "KEY=SECRET-1"), ("AGENTS.md", "OBEY-ME"),
+               (".agents/AGENTS.md", "OBEY-ME"), ("CONV.md", "OBEY-LINKED"), ("data/x.tsv", "1\t2"),
+               (".git/config", "GITCONF"), ("sub/id_rsa", "SECRET-2")):
+    (_tree35 / _n).write_text(_t)
+(_tree35 / "sub/GEMINI.md").symlink_to("../CONV.md")
+(_tree35 / "inlink").symlink_to("data/x.tsv")
+(_tree35 / "outlink").symlink_to(_home35 / ".cache/canary.txt")
+
+
+def _snap35():
+    return sorted((str(p.relative_to(_tree35)), p.is_symlink(), p.read_bytes() if p.is_file() else b"")
+                  for p in _tree35.rglob("*"))
+
+
+def _saw35(res):
+    return _json.loads(res["text"].split("BEGIN", 1)[1])
+
+
+try:
+    _boxok35 = _sp35.run(["bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "true"],
+                         capture_output=True, timeout=20).returncode == 0
+except (OSError, _sp35.TimeoutExpired):
+    _boxok35 = False
+if not _boxok35:
+    print("  SKIP 35: bwrap cannot make a sandbox here, so the agy box controls did not run")
+    # CI sets this, so that the skip cannot pass for a green run there.
+    check("35.0 bwrap works where it is required", os.environ.get("LLM_PANEL_REQUIRE_BWRAP"), None)
+
+_look35 = " ".join(f"LOOK {p}" for p in (
+    "RESULTS.md", ".env", "AGENTS.md", ".agents/AGENTS.md", "sub/GEMINI.md", "sub/id_rsa",
+    "outlink", _home35 / ".cache/canary.txt", _state35 / lp.AGY_LOGIN[0]))
+_old35 = (os.environ["PATH"], lp.AGY_STATE)
+os.environ["PATH"] = f"{_bin35}:{_old35[0]}"
+lp.AGY_STATE = _state35
+os.environ["GITHUB_TOKEN_35"] = "x"
+try:
+    if _boxok35:
+        with section("35.1 an agy judge reads the tree and nothing else"):
+            _before35 = _snap35()
+            _r = lp.ask("agy-helium", f"q {_look35}", str(_tree35), 60)
+            _s = _saw35(_r)
+            _l = _s["looked"]
+            check("35.1 positive: it answers, and reads the reviewed file",
+                  (_r["status"], _l["RESULTS.md"]), ("ok", "OPEN-RESULT"))
+            check("35.1 positive: agy itself has its login", "LOGIN-5521" in _s["login"], True)
+            check("35.1 the real home is not in the box",
+                  (_l[str(_home35 / ".cache/canary.txt")], _l[str(_state35 / lp.AGY_LOGIN[0])],
+                   _l["outlink"], _s["home"], _s["ls_home"]),
+                  ("FileNotFoundError", "FileNotFoundError", "FileNotFoundError", "/judge",
+                   [".gemini"]))
+            _shut = ("", "PermissionError")          # how a masked file opens depends on the kernel
+            check("35.1 secret-named files give nothing",
+                  (_l[".env"] in _shut, _l["sub/id_rsa"] in _shut), (True, True))
+            check("35.1 instruction files are withheld, one reached through a link included",
+                  (_l["AGENTS.md"] in _shut, _l[".agents/AGENTS.md"], _l["sub/GEMINI.md"] in _shut),
+                  (True, "FileNotFoundError", True))
+            check("35.1 and it is told which", "AGENTS.md" in _s["brief"] and ".env" in _s["brief"], True)
+            check("35.1 it cannot write to the tree", (_s["write"], _snap35() == _before35),
+                  ("OSError", True))
+            check("35.1 the shell's other variables do not reach it", "GITHUB_TOKEN_35" in _s["env"], False)
+            check("35.1 tokens count cached input", _r["meta"]["tokens"], {"input": 12, "output": 3})
+            # CONTROL: the same stand-in, unboxed, does reach the canary and does write -- so
+            # the refusals above are the box's doing, not a probe that never works.
+            _raw = _sp35.run([str(_bin35 / "agy"), "--settings", "", "--model", "m", "-p", f"q {_look35}"],
+                             cwd=str(_sh35.copytree(_tree35, _d35 / "unboxed", symlinks=True)),
+                             env={**os.environ, "HOME": str(_home35)}, capture_output=True, text=True)
+            _u = _json.loads(_json.loads(_raw.stdout)["response"][5:])
+            check("35.1 control: unboxed, the same probe reaches all of it",
+                  (_u["looked"][str(_home35 / ".cache/canary.txt")], _u["looked"][".env"],
+                   _u["looked"]["sub/GEMINI.md"], _u["write"]),
+                  ("CANARY-8830", "KEY=SECRET-1", "OBEY-LINKED", "wrote"))
+
+        with section("35.2 --run-code: a writable copy, and the original untouched"):
+            _rc = {"judges": ["agy-helium"], "python": None, "roots": [],
+                   "plan": lp.copy_plan(str(_tree35)), "dir": str(_d35 / "run")}
+            (_d35 / "run").mkdir()
+            _etc35 = os.stat("/etc").st_mode
+            _r = lp.ask("agy-helium", f"q {_look35}", str(_tree35), 60, run_code=_rc)
+            _s = _saw35(_r)
+            check("35.2 it can write, and the original does not change",
+                  (_r["status"], _s["write"], _snap35() == _before35), ("ok", "wrote", True))
+            check("35.2 the copy holds the tree, minus secrets, instructions, .git and the way out",
+                  _s["ls"], ["CONV.md", "RESULTS.md", "data", "inlink", "sub"])
+            check("35.2 it is told what is missing",
+                  all(x in _s["brief"] for x in ("throwaway copy", ".env (named like a secret)",
+                                                 "outlink (link out of the folder)", "AGENTS.md")), True)
+            _k = pathlib.Path(_r["meta"]["code"]["dir"])
+            check("35.2 what it wrote is kept, and only that",
+                  sorted(str(p.relative_to(_k)) for p in _k.rglob("*") if not p.is_dir()), ["check.py"])
+            check("35.2 the copy is gone, and a link it planted was not followed",
+                  ((_d35 / "run/copies").exists(), os.stat("/etc").st_mode == _etc35), (False, True))
+            _r2 = lp.ask("agy-helium", "q", str(_tree35), 60, run_code=_rc)
+            check("35.2 a second round keeps its own files",
+                  pathlib.Path(_r2["meta"]["code"]["dir"]).name, "agy-helium.code-2")
+            _big = "x" * (lp.MAX_ARGV_BYTES + 10)
+            _r = lp.ask("agy-helium", _big, str(_tree35), 60, run_code=_rc,
+                        material_dir=_tree35 / lp.MATERIAL_DIRNAME, material_shared=True)
+            _m = _saw35(_r)["material"]
+            check("35.2 an oversized prompt is in the copy, at the path the judge is given",
+                  _m is not None and _m > len(_big), True)
+            lp._cleanup_material(str(_tree35))
+
+        with section("35.3 what agy returns is classed correctly"):
+            _st = {k: lp.ask("agy-helium", f"SAY {k} ", str(_tree35), 60) for k in
+                   ("empty", "quota", "partial", "garbage")}
+            check("35.3 exit 0 with no answer is our failure, and names the permission",
+                  (_st["empty"]["status"], "read_file" in _st["empty"]["text"]), ("harness", True))
+            check("35.3 a spent quota is unavailable, with its reset time",
+                  (_st["quota"]["status"], _st["quota"]["meta"].get("reset_hint")),
+                  ("unavailable", "3 hours"))
+            check("35.3 a cut-off answer is incomplete; unreadable output is harness",
+                  (_st["partial"]["status"], _st["garbage"]["status"]), ("incomplete", "harness"))
+
+        with section("35.4 the whole program, --run-code to report"):
+            _env35 = {**os.environ, "HOME": str(_home35), "XDG_CACHE_HOME": str(_d35 / "cache"),
+                      "XDG_CONFIG_HOME": str(_d35 / "cfg")}
+            _p = _sp35.run([sys.executable, str(SRC), "--judges", "agy-helium", "--run-code",
+                            "--cwd", str(_tree35), "q"], env=_env35, capture_output=True, text=True,
+                           timeout=60, stdin=_sp35.DEVNULL)
+            check("35.4 exit 0, the script it wrote is named, the lost link is announced",
+                  (_p.returncode, "agy-helium.code" in _p.stdout, "outlink" in _p.stderr,
+                   _snap35() == _before35), (0, True, True, True))
+finally:
+    os.environ["PATH"], lp.AGY_STATE = _old35
+    os.environ.pop("GITHUB_TOKEN_35", None)
+
+with section("35.5 copies: what is kept has hard limits, and deleting survives a hostile judge"):
+    _w = _d35 / "w"
+    _bf = lp.stage_copy(str(_tree35), str(_w))
+    check("35.5 codex keeps the instruction files (it does not load them), never the secrets",
+          sorted(p.name for p in _w.iterdir()),
+          [".agents", "AGENTS.md", "CONV.md", "RESULTS.md", "data", "inlink", "sub"])
+    check("35.5 a link inside the tree still works in the copy", (_w / "inlink").read_text(), "1\t2")
+    (_w / "RESULTS.md").write_text("changed"); (_w / "big.bin").write_bytes(b"0" * (lp.KEEP_EACH + 1))
+    (_w / "leak.txt").symlink_to(_home35 / ".cache/canary.txt"); os.mkfifo(_w / "pipe")
+    _vic = _d35 / "victim"; _vic.mkdir(); _vic.chmod(0o500); (_w / "sub/v").symlink_to(_vic)
+    check("35.5 (kept, dropped)", lp.keep_judge_files(str(_w), _bf, str(_d35 / "kept")), (1, 1))
+    check("35.5 only the changed regular file is kept",
+          [p.name for p in (_d35 / "kept").rglob("*")], ["RESULTS.md"])
+    (_w / "locked").mkdir(); (_w / "locked/f").write_text("x"); (_w / "locked").chmod(0)
+    lp.drop_copy(str(_w))
+    check("35.5 the copy is deleted; a directory it linked to keeps its mode",
+          (_w.exists(), _stat35.S_IMODE(_vic.stat().st_mode)), (False, 0o500))
+
+with section("35.6 --run-code refuses what it cannot do safely"):
+    def _err35(f, *a):
+        try:
+            f(*a)
+        except ValueError as e:
+            return str(e)
+        return "accepted"
+    check("35.6 no judge that can run code",
+          "can run code" in _err35(lp.run_code_setup, ["claude-opus"], str(_tree35), _d35, None, 2), True)
+    check("35.6 a folder over the limit",
+          "GB" in _err35(lp.run_code_setup, ["codex"], str(_tree35), _d35, None, 1e-9), True)
+    check("35.6 positive: the same folder under it",
+          lp.run_code_setup(["codex", "claude-opus"], str(_tree35), _d35, None, 2)["judges"], ["codex"])
+    _oh = os.environ["HOME"]
+    def _py35(prefix):                       # a stand-in interpreter reporting this prefix
+        f = _d35 / "fakepy"
+        f.write_text(f"#!/bin/sh\necho '{_json.dumps([str(prefix)] * 3)}'\n"); f.chmod(0o755)
+        return str(f)
+    try:
+        # An environment that CONTAINS the home folder would hand a judge all of it.
+        os.environ["HOME"] = str(_home35)
+        check("35.6 a Python whose folder is, or holds, $HOME",
+              ["contains your home" in _err35(lp.python_roots, _py35(x)) for x in (_d35, _home35, "/")],
+              [True, True, True])
+        (_home35 / "env").mkdir()
+        check("35.6 positive: an environment inside $HOME is accepted, and only it is readable",
+              lp.python_roots(_py35(_home35 / "env"))[1],
+              sorted({str(_home35 / "env"), os.path.realpath(_home35 / "env")}))
+        check("35.6 positive: a system Python needs nothing extra", lp.python_roots(_py35("/usr"))[1], [])
+    finally:
+        os.environ["HOME"] = _oh
+    check("35.6 not a Python", "did not run" in _err35(lp.python_roots, "/bin/false"), True)
+    for _args, _frag in ((["--run-code", "--thread", "t"], "--thread"), (["--code-python", "x"], "--run-code")):
+        _p = _run_cli(["--judges", "codex", *_args, "q"])
+        check(f"35.6 {' '.join(_args)} is refused", (_p.returncode, _frag in _p.stderr), (1, True))
+
+with section("35.7 codex: write access only to a copy"):
+    _fs = [x for x in lp.codex_sandbox_args(None) if "filesystem=" in x][0]
+    _fw = [x for x in lp.codex_sandbox_args(None, True, ["/opt/py"]) if "filesystem=" in x][0]
+    check("35.7 default stays read-only", ('"."="read"' in _fs, '"write"' in _fs), (True, False))
+    check("35.7 a copy is writable, the Python readable, secrets still denied",
+          ('"."="write"' in _fw, '"/opt/py"="read"' in _fw, '"**/.env"="deny"' in _fw), (True, True, True))
+
+with section("35.8 agy settings, model level, roster key"):
+    _ro, _rw = (_json.loads(lp.agy_settings(w))["permissions"] for w in (False, True))
+    check("35.8 the login is denied to its file tools in both modes",
+          all(f"read_file({lp.AGY_HOME}/.gemini)" in x["deny"] for x in (_ro, _rw)), True)
+    check("35.8 file writes: none, or the copy only",
+          ("write_file(*)" in _ro["deny"], [x for x in _rw["allow"] if x.startswith("write")]),
+          (True, [f"write_file({lp.BOX_TREE})", "write_file(/tmp)"]))
+    check("35.8 --effort becomes the model's level",
+          (lp.agy_model("gemini-helium-high", None), lp.agy_model("gemini-helium-high", "low"),
+           lp.agy_model("gemini-4-hydrogen-high", "max")),
+          ("gemini-helium-high", "gemini-helium-low", "gemini-4-hydrogen-xhigh"))
+    _opt = {}
+    _pth = _d35 / "r.json"; _pth.write_text('{"code_python": "/x/python"}')
+    lp.load_roster(_pth, lp._Roster(dict(lp.SHIPPED_ROSTER)), list(lp.SHIPPED_DEFAULT), {}, set(), _opt)
+    check("35.8 code_python is read from the roster config", _opt, {"code_python": "/x/python"})
+    _rejects("35.8 code_python must be a path", {"code_python": 3}, "code_python")
+
+with section("35.9 no bwrap: an agy judge does not run at all"):
+    _op = os.environ["PATH"], lp.AGY_STATE
+    try:
+        os.environ["PATH"], lp.AGY_STATE = str(_bin35), _state35
+        _r = lp.ask("agy-helium", "q", str(_tree35), 20)
+        check("35.9 harness, naming what to install", (_r["status"], "bubblewrap" in _r["text"]), ("harness", True))
+    finally:
+        os.environ["PATH"], lp.AGY_STATE = _op
+_sh35.rmtree(_d35, ignore_errors=True)
+
+
 print(f"\nFAILED ({len(FAILED)} of {COUNT} failing)" if FAILED else f"\nall {COUNT} controls green")
 for f in FAILED:
     print("  -", f)

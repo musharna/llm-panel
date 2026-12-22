@@ -13,7 +13,7 @@ llm-panel --judges codex --diff "What is wrong with this change?"   # one judge 
 panel-report --open                  # the run as one HTML page
 ```
 
-Any one of `codex`, `claude`, `opencode` or `ollama` on your PATH is enough to start; the
+Any one of `codex`, `claude`, `opencode`, `agy` or `ollama` on your PATH is enough to start; the
 [roster](#configure-your-roster) is where you add the rest. Unlike a single-reviewer bot,
 the panel is N readers who cannot see each other, a rebuttal round in which they defend or
 withdraw, and a [recall benchmark](#on-real-prs-aacr-bench) that says what they miss.
@@ -74,7 +74,7 @@ reported as `harness`:
 | `recall/aacr-upstream` | runs the panel over AACR-Bench PRs and hands the findings to **upstream's** evaluator  |
 | `recall/aacr-score`    | invokes that evaluator, and refuses to report a number from a judge that isn't running |
 | `claimlib.py`          | the one measurement boundary: reviews → span-grounded observations                     |
-| `*-controls`           | the regression suites — 1302 controls, most of them tied to a defect that shipped      |
+| `*-controls`           | the regression suites — 1345 controls, most of them tied to a defect that shipped      |
 
 ## Beside the review bots
 
@@ -136,6 +136,7 @@ and you need at most one to start:
 | `codex`    | OpenAI's CLI                                 | a ChatGPT plan, not metered API                                               |
 | `opencode` | multi-provider CLI most judges route through | your OpenRouter / HuggingFace keys                                            |
 | `claude`   | Anthropic's CLI                              | a claude.ai subscription (setting `ANTHROPIC_API_KEY` switches it to metered) |
+| `agy`      | Google's Antigravity CLI                     | a Google AI plan; also needs `bubblewrap`                                     |
 | `ollama`   | local models                                 | free, and no tool loop — see the caveat below                                 |
 
 A judge whose tool is missing is reported as `harness` and the panel exits 4 — one judge's
@@ -172,6 +173,35 @@ tree's `AGENTS.md`/`CLAUDE.md` are not loaded as instructions (codex
 HOME, locale, proxy and CA variables, its own config dir and credential); name anything
 else it needs in `LLM_PANEL_PASS_ENV` (comma-separated).
 
+`agy` judges run inside a [bubblewrap](https://github.com/containers/bubblewrap) box that
+holds the reviewed tree, system paths and an empty home folder. agy's own sandbox stays on
+inside it but is not enough alone: on 1.6.1 it left `~/.cache` readable and writable, which is
+where earlier panels' answers are. agy sees its own login; the commands it runs see neither
+the login nor the network. agy has no switch to ignore `AGENTS.md`, `GEMINI.md` and
+`.agents/`, so those are withheld from it, and it is told so. Without `bwrap` an `agy` judge
+reports `harness` and does not run.
+
+### Letting judges run code
+
+`--run-code` lets `codex` and `agy` judges check a claim by computing it, not just reading
+about it:
+
+```sh
+llm-panel --run-code --cwd analysis/ "Do the numbers in RESULTS.md follow from data/?"
+```
+
+Each gets its own throwaway copy of `--cwd` that it can write to and run things in; the
+original is never writable. Other judges read as usual. The scripts a judge wrote are kept in
+the run directory as `<judge>.code/`. With `--rebut`, the second round gets fresh copies, so
+judges can recompute each other's numbers.
+
+- Not copied: `.git`, `node_modules`, `.venv`, `__pycache__`, secret-named files, and links
+  that lead out of the folder. Judges are told what is missing.
+- A folder over 2 GB is refused (`--copy-max-gb` raises it); there is one copy per judge.
+- `--code-python PATH`, or `"code_python"` in the roster config, names a Python whose packages
+  judges may use. Its environment is mounted read-only.
+- No network, and not with `--thread`.
+
 ## Configure your roster
 
 **The built-in judge list is a default, not a fixture — it names the author's accounts.**
@@ -197,7 +227,7 @@ a panel you didn't ask for, and bill you for it:
 }
 ```
 
-`null` drops a shipped judge. `default` is the panel run when `--judges` is absent.
+`null` drops a shipped judge. `code_python` (optional) is the Python for `--run-code`. `default` is the panel run when `--judges` is absent.
 `llm-panel --list` shows the roster offline and marks config-defined judges.
 `llm-panel --check` actually pings each one. `llm-panel --help-config` prints this schema.
 
@@ -294,7 +324,7 @@ exit 9 — the PR's tree carries `.opencode/` or claude hooks the judges would r
 exit 5, when no judge answered, and posts the panel on 0 or 4. This repository runs it on its own pull requests
 (`.github/workflows/panel.yml`, installing from source).
 
-Judges reading through `codex`/`opencode`/`claude` can **read your repo**. `ollama` judges
+Judges reading through `codex`/`opencode`/`claude`/`agy` can **read your repo**. `ollama` judges
 answer from the prompt alone with no tool loop, so they cannot verify a claim against code.
 Treat their findings accordingly.
 
@@ -397,7 +427,7 @@ licensing are in
 
 ```sh
 ./claimlib-controls              #  90
-./llm-panel-controls             # 466
+./llm-panel-controls             # 720
 ./panel-report-controls          # 353
 ./panel-triage-controls          #  27
 ./recall/aacr-upstream-controls  # 118

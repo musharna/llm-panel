@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+**Judges can run code (`--run-code`)**
+- `codex` and `agy` judges each get a throwaway, writable copy of `--cwd` and can recompute a
+  claim from the data. The original is never writable. Scripts they write are kept as
+  `<judge>.code/` in the run directory. `--code-python` (or `code_python` in the roster config)
+  gives them a Python environment, read-only. Refused with `--thread`, over `--copy-max-gb`
+  (default 2), or when no selected judge can run code.
+
+**New transport: `agy`, Google's Antigravity CLI**
+- Shipped judges `agy-hydrogen` and `agy-helium`, on the Google AI plan agy is signed in to.
+  Not in the default panel.
+- They run only inside a bubblewrap box with an empty home folder: agy 1.6.1's own sandbox
+  leaves `~/.cache`, and so earlier panels' answers, readable and writable. `AGENTS.md`,
+  `GEMINI.md` and `.agents/` are withheld, because agy obeys them and has no switch for it.
+
 ## 0.2.0 — 2026-12-04
 
 Fixes from a 14-judge panel run on llm-panel's own main script, plus the gaps that audit
