@@ -74,7 +74,7 @@ reported as `harness`:
 | `recall/aacr-upstream` | runs the panel over AACR-Bench PRs and hands the findings to **upstream's** evaluator  |
 | `recall/aacr-score`    | invokes that evaluator, and refuses to report a number from a judge that isn't running |
 | `claimlib.py`          | the one measurement boundary: reviews → span-grounded observations                     |
-| `*-controls`           | the regression suites — 1345 controls, most of them tied to a defect that shipped      |
+| `*-controls`           | the regression suites — 1346 controls, most of them tied to a defect that shipped      |
 
 ## Beside the review bots
 
@@ -427,7 +427,7 @@ licensing are in
 
 ```sh
 ./claimlib-controls              #  90
-./llm-panel-controls             # 720
+./llm-panel-controls             # 721
 ./panel-report-controls          # 353
 ./panel-triage-controls          #  27
 ./recall/aacr-upstream-controls  # 118

@@ -1257,7 +1257,9 @@ def run_code_brief(rc, kind):
             f"reaches the original. {py} There is no network. Where a claim can be checked by "
             "computing it from the data or by running the code, do that instead of reasoning "
             "about it, and test your check on a case whose answer you know. Say which findings "
-            "you computed and which you only read. Cite files by path relative to this folder."
+            "you computed and which you only read. Save the code behind each finding as a file "
+            "in the current directory, not in /tmp or inline: those files are kept for the "
+            "person who asked, and nothing else is. Cite files by path relative to this folder."
             + (f" Not in your copy: {_some(out)}." if out else "") + "\n\n---\n\n")
 
 
@@ -3049,6 +3051,18 @@ REBUT_INSTRUCTIONS = (
 
 # New feature, not a bug fix: ROOT_CAUSE_OK
 # Filesystem writes below are read back live after a real run: # BOUNDARY_OK
+def count_positions(text):
+    """How many of each rebuttal label a judge used, one per line that starts with it.
+
+    Colon OR em/en dash, with an optional qualifier. The old rf"^\\s*\\**{k}:" counted 3 of one
+    judge's 57 positions because it wrote "MISSED \u2014 ..." rather than "MISSED: ...", and
+    until 2026-12-21 a judge that wrote them as a bullet list was not counted at all. A bare
+    hyphen after the label is excluded on purpose ("REJECT-worthy ...")."""
+    return {k: len(re.findall(rf"^\s*(?:[-*+]\s+)?\**{k}\**[^:\u2014\u2013]{{0,24}}?\s*[:\u2014\u2013]\s",
+                              text, re.M | re.I))
+            for k in ("UPHOLD", "REJECT", "CONCEDE", "MISSED")}
+
+
 def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, live=False,
                   effort=None, images=None, progress=None):
     """Round 2: each judge answers the OTHERS' findings. Round 1 is never overwritten.
@@ -3178,12 +3192,7 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
     for j in answered:
         if rebuts[j]["status"] != "ok":
             continue
-        # Colon OR em/en dash, with an optional qualifier. The old rf"^\s*\**{k}:" counted
-        # 3 of one judge's 57 positions because it wrote "MISSED — ..." rather than
-        # "MISSED: ...". A bare hyphen is excluded on purpose ("REJECT-worthy ...").
-        counts = {k: len(re.findall(rf"^\s*\**{k}\**[^:\u2014\u2013]{{0,24}}?\s*[:\u2014\u2013]\s",
-                                    rebuts[j]["text"], re.M | re.I))
-                  for k in ("UPHOLD", "REJECT", "CONCEDE", "MISSED")}
+        counts = count_positions(rebuts[j]["text"])
         if any(counts.values()):
             tally[j] = counts
     if tally:
