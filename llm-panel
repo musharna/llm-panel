@@ -22,6 +22,7 @@ re-run it. (Caught by this rule: a dead ollama daemon first reported as `refused
   llm-panel --judges codex,big-pickle "q"  # pick the roster
   llm-panel --rebut --diff "review this"    # + a round where judges answer each other
   llm-panel --thread design "..."           # persistent conversation; judges remember
+  llm-panel --run-code "check the numbers"  # codex and agy judges may run code in a copy
   llm-panel --list                         # print the roster (offline; no network)
   llm-panel --check                        # actually ping each judge and report
   llm-panel --show                         # reprint the last panel
@@ -56,6 +57,7 @@ judge refusing.
 import argparse, concurrent.futures as cf, datetime, json, os, pathlib, re, shutil, subprocess, sys, time
 import atexit
 import base64
+import errno
 try:
     import fcntl                      # POSIX only; main() says so on Windows instead of a traceback
 except ImportError:                   # pragma: no cover
@@ -65,6 +67,7 @@ import hashlib
 import random
 import secrets
 import signal
+import stat
 import threading
 import tomllib
 import traceback
@@ -128,6 +131,12 @@ ROSTER = {
     "vis-gpt":       ("orvision", "openai/gpt-5.6"),
     "claude-opus":   ("claude",   "opus"),
     "claude-sonnet": ("claude",   "sonnet"),
+    # --- Google through the Antigravity CLI (`agy`), on the Google AI plan it is signed in
+    # to. Google's terms allow the unmodified CLI to be run headless by another tool; they do
+    # not allow its login to be used outside it, so there is no direct-HTTP version of these.
+    # Always run inside a bubblewrap box (agy_box_args). The level is part of the model id.
+    "agy-hydrogen":  ("agy",      "gemini-4-hydrogen-high"),
+    "agy-helium":    ("agy",      "gemini-helium-high"),
     # Local; needs `ollama serve` (start it, and stop it when done -- it pins VRAM).
     # `ollama list` returns EMPTY when the daemon is down, which reads as "no models
     # installed" rather than "cannot see them" -- check the daemon before believing it.
@@ -194,10 +203,12 @@ CONFIG_PATH = pathlib.Path(
 TRANSPORTS = {kind for kind, _ in SHIPPED_ROSTER.values()}
 FAMILY_OF = {}          # judge -> vendor, for judges a config declares one
 FROM_CONFIG = set()     # judges the config added or redefined; shown by --list
+OPTIONS = {}            # roster.json settings that are not judges: code_python
 
 
-def load_roster(path, roster, default, families, added):
-    """Apply the user's roster.json onto the shipped defaults, in place.
+def load_roster(path, roster, default, families, added, options=None):
+    """Apply the user's roster.json onto the shipped defaults, in place. `options`, if
+    given, receives the settings that are not judges (`code_python`).
 
     Returns the (possibly replaced) default panel list. Raises ValueError with a
     message naming the offending key; the caller turns that into a clean exit.
@@ -215,8 +226,14 @@ def load_roster(path, roster, default, families, added):
     if not isinstance(cfg, dict):
         raise ValueError(f"{path}: top level must be an object, got {type(cfg).__name__}")
     for key in cfg:
-        if key not in ("judges", "default"):
-            raise ValueError(f"{path}: unknown key {key!r} (expected 'judges' or 'default')")
+        if key not in ("judges", "default", "code_python"):
+            raise ValueError(f"{path}: unknown key {key!r} (expected 'judges', 'default' or "
+                             f"'code_python')")
+    if "code_python" in cfg:
+        if not isinstance(cfg["code_python"], str) or not cfg["code_python"].strip():
+            raise ValueError(f"{path}: 'code_python' must be the path of a Python interpreter")
+        if options is not None:
+            options["code_python"] = cfg["code_python"].strip()
 
     judges = cfg.get("judges", {})
     if not isinstance(judges, dict):
@@ -841,7 +858,10 @@ def _cleanup_material(repo):
 DEFAULT = ["codex", "big-pickle", "nemotron"]
 
 # ollama is deliberately absent: that transport uses the HTTP API, not the CLI.
-BINARY = {"codex": "codex", "opencode": "opencode", "claude": "claude"}
+BINARY = {"codex": "codex", "opencode": "opencode", "claude": "claude", "agy": "agy"}
+# The transports that are a CLI with file tools: the prompt is one argv element, and a judge
+# can be pointed at a file instead of being sent its contents.
+CLI_KINDS = ("codex", "claude", "opencode", "agy")
 # What to DO about a missing one. Deliberately says what the tool is and who bills for it,
 # because the two subscription transports are the reason a panel can be cheap, and that is
 # not guessable from the binary's name.
@@ -852,6 +872,8 @@ INSTALL_HINT = {
                 "then `opencode auth login` for OpenRouter/HuggingFace",
     "claude":   "Anthropic's CLI -- see claude.ai/code (uses a claude.ai subscription; "
                 "setting ANTHROPIC_API_KEY switches it to metered billing instead)",
+    "agy":      "Google's Antigravity CLI -- see antigravity.google; run `agy` once to sign "
+                "in (uses a Google AI plan). Also needs bubblewrap: `apt install bubblewrap`",
 }
 STATE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")) / "llm-panel"
 
@@ -865,7 +887,7 @@ def die(msg, code=1):
 # now, so config judges get the `~N` repeat handling for free.
 SHIPPED_DEFAULT = list(DEFAULT)   # captured before a config can replace it
 try:
-    DEFAULT = load_roster(CONFIG_PATH, ROSTER, DEFAULT, FAMILY_OF, FROM_CONFIG)
+    DEFAULT = load_roster(CONFIG_PATH, ROSTER, DEFAULT, FAMILY_OF, FROM_CONFIG, OPTIONS)
 except ValueError as e:
     die(str(e))        # 1: "usage, config, or a failure of this program", as --help says
 
@@ -947,8 +969,10 @@ def codex_install_root(exe=None):
     return real.parent
 
 
-def codex_sandbox_args(root):
+def codex_sandbox_args(root, writable=False, roots=()):
     """The `-c` overrides that put a codex judge in the llm-panel permission profile.
+    `writable` (a --run-code copy, never the reviewed tree) lets its commands write there, and
+    `roots` are extra directories they may read: the --run-code Python.
 
     Secret-named files in the tree are denied by glob (SECRET_NAME_PATTERNS): `deny` wins
     over the workspace's `read` (developers.openai.com/codex/permissions, "Deny reads with
@@ -963,10 +987,10 @@ def codex_sandbox_args(root):
     instructions=false` drops the skills catalog, where a repo skill's description would
     sit (codex_repo_skill_args disables the skills themselves)."""
     fs = {":minimal": "read",
-          ":workspace_roots": {".": "read",
+          ":workspace_roots": {".": "write" if writable else "read",
                                **{f"**/{p}": "deny" for p in SECRET_NAME_PATTERNS}}}
-    if root:
-        fs[str(root)] = "read"
+    for d in ([root] if root else []) + list(roots):
+        fs[str(d)] = "read"
     # JSON string escapes are valid TOML basic-string escapes, so json.dumps quotes a path.
     inline = "{" + ", ".join(
         f"{json.dumps(k)}=" + ("{" + ", ".join(f"{json.dumps(a)}={json.dumps(b)}"
@@ -1013,6 +1037,440 @@ def codex_repo_skill_args(repo):
         return []
     return ["-c", "skills.config=[" + ", ".join(
         f"{{path={json.dumps(p)}, enabled=false}}" for p in paths) + "]"]
+
+
+# --- --run-code: a throwaway copy per judge (2026-12-21) -----------------------------------
+# A judge that only reads can say a statistic looks wrong; one that can run code can show it.
+# Two outside reviews of one analysis found an error a read-only audit had missed (a per-gene
+# average hid two clusters) by recomputing from the data. A judge never runs code in the
+# reviewed folder: it gets a copy, writable, and the original is not mounted or writable.
+RUN_CODE_KINDS = ("codex", "agy")       # the transports whose commands run in an OS sandbox
+RUN_CODE = None                         # set by main() for --run-code; see run_code_setup
+COPY_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
+# What agy loads from a workspace as INSTRUCTIONS (measured on 1.6.1: it obeyed AGENTS.md,
+# GEMINI.md and .agents/AGENTS.md; its docs add rules, hooks, plugins and MCP servers under
+# .agents/). It has no switch for that, so an agy judge does not get these files at all.
+AGY_INSTRUCTIONS = frozenset({"agents.md", "gemini.md", ".agents", ".agent", ".gemini"})
+KEEP_FILES, KEEP_EACH, KEEP_TOTAL = 200, 2 ** 20, 20 * 2 ** 20
+
+
+def tree_entries(root, skip=COPY_SKIP_DIRS):
+    """Every entry under `root`, never following a symlink: (relpath, DirEntry, kind), kind
+    one of file, dir, link, special, secret, skipped, unreadable. secret directories, and
+    those named in `skip`, are not descended into."""
+    stack = [""]
+    while stack:
+        rel = stack.pop()
+        try:
+            with os.scandir(os.path.join(root, rel)) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            yield rel, None, "unreadable"
+            continue
+        for e in entries:
+            r = os.path.join(rel, e.name)
+            if looks_secret(e.name):
+                yield r, e, "secret"
+            elif e.is_symlink():
+                yield r, e, "link"
+            elif e.is_dir(follow_symlinks=False):
+                if e.name in skip:
+                    yield r, e, "skipped"
+                else:
+                    yield r, e, "dir"
+                    stack.append(r)
+            else:
+                yield r, e, "file" if e.is_file(follow_symlinks=False) else "special"
+
+
+def _link_inside(root, rel, hide=frozenset()):
+    """(target, why_not): the relative target to give a copied symlink, or None and the reason
+    when it leads out of the tree or to something the copy does not have."""
+    real = os.path.realpath(os.path.join(root, rel))
+    try:
+        inner = pathlib.PurePath(real).relative_to(root)
+    except ValueError:
+        return None, "link out of the folder"
+    if any(p in COPY_SKIP_DIRS or looks_secret(p) or p.lower() in hide for p in inner.parts):
+        return None, "link to something not copied"
+    return os.path.relpath(real, os.path.join(root, os.path.dirname(rel))), None
+
+
+def copy_plan(repo):
+    """What a judge's copy of `repo` would hold: {"files", "bytes", "left_out": [(rel, why)]}."""
+    root = os.path.realpath(repo)
+    n = size = 0
+    out = []
+    for rel, e, kind in tree_entries(root):
+        if kind == "file":
+            try:
+                nbytes = e.stat(follow_symlinks=False).st_size
+            except OSError:
+                nbytes = None
+            if nbytes is None or not os.access(e.path, os.R_OK):
+                out.append((rel, "unreadable"))
+                continue
+            size += nbytes
+            n += 1
+        elif kind == "link":
+            why = _link_inside(root, rel)[1]
+            if why:
+                out.append((rel, why))
+        elif kind in ("secret", "special", "unreadable"):
+            out.append((rel or ".", {"secret": "named like a secret"}.get(kind, kind)))
+        elif kind == "skipped":
+            out.append((rel, "not copied"))
+    return {"files": n, "bytes": size, "left_out": out}
+
+
+def _copy_file(src, dest):
+    """Copy one regular file, through descriptors: a file swapped for a link while the copy
+    runs is refused (ELOOP), never followed. Returns (size, mtime_ns) as written."""
+    with open(os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as a:
+        st = os.fstat(a.fileno())
+        mode = 0o600 | (st.st_mode & 0o100)
+        with open(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as b:
+            shutil.copyfileobj(a, b, 2 ** 20)
+            b.flush()
+            os.utime(b.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+            out = os.fstat(b.fileno())
+    return out.st_size, out.st_mtime_ns
+
+
+def stage_copy(repo, dest, hide=frozenset()):
+    """Copy `repo` to the new directory `dest` for one judge, minus what copy_plan leaves out
+    and minus any name in `hide` (lowercase). Returns {rel: (size, mtime_ns)} as copied, which
+    is how keep_judge_files tells the judge's files from ours."""
+    root = os.path.realpath(repo)
+    os.makedirs(dest, mode=0o700)
+    before = {}
+    for rel, e, kind in tree_entries(root):
+        if any(p.lower() in hide for p in pathlib.PurePath(rel).parts):
+            continue
+        to = os.path.join(dest, rel)
+        if kind == "dir":
+            os.mkdir(to, 0o700)
+        elif kind == "link":
+            target = _link_inside(root, rel, hide)[0]
+            if target is not None:
+                os.symlink(target, to)
+        elif kind == "file":
+            try:
+                before[rel] = _copy_file(e.path, to)
+            except OSError as err:
+                # Unreadable (copy_plan named it), just deleted, or just made a link. Anything
+                # else, a full disk above all, is a broken copy and has to stop the judge.
+                if err.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ELOOP):
+                    raise
+    return before
+
+
+def keep_judge_files(work, before, dest):
+    """Save what the judge wrote in its copy -- its scripts are the evidence for its numbers.
+
+    The judge controlled every name and byte here, so only regular files are taken, opened
+    without following links, and all three limits are hard. Returns (kept, left_behind)."""
+    kept = dropped = total = 0
+    for rel, e, kind in tree_entries(work):
+        if kind == "secret" or (kind == "file" and rel.endswith(".pyc")):
+            continue
+        if kind != "file" or rel.split(os.sep, 1)[0] == MATERIAL_DIRNAME:
+            continue
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue                          # gone since the listing
+        if before.get(rel) == (st.st_size, st.st_mtime_ns):
+            continue
+        if kept >= KEEP_FILES:
+            dropped += 1
+            continue
+        try:
+            with open(os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
+                data = fh.read(KEEP_EACH + 1)
+            if len(data) > KEEP_EACH or total + len(data) > KEEP_TOTAL:
+                dropped += 1
+                continue
+            to = pathlib.Path(dest) / rel
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(data)
+        except OSError:
+            dropped += 1
+            continue
+        kept += 1
+        total += len(data)
+    return kept, dropped
+
+
+def _own_dir(path, dir_fd=None):
+    """chmod 0700 a directory a judge may have locked, never one a link leads to."""
+    flags = os.O_NOFOLLOW | os.O_DIRECTORY
+    try:
+        if hasattr(os, "O_PATH"):             # opens a directory of mode 000, then acts on IT
+            fd = os.open(path, flags | os.O_PATH, dir_fd=dir_fd)
+            try:
+                os.chmod(f"/proc/self/fd/{fd}", 0o700)
+            finally:
+                os.close(fd)
+        elif stat.S_ISDIR(os.stat(path, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            os.chmod(path, 0o700, dir_fd=dir_fd)
+    except OSError:
+        pass                                  # drop_copy reports a copy it could not delete
+
+
+def drop_copy(work):
+    """Delete a judge's copy, including directories (or the copy itself) the judge locked."""
+    _own_dir(work)
+    if os.path.isdir(work) and not os.path.islink(work):
+        for _, dirs, _, fd in os.fwalk(work):
+            for x in dirs:
+                _own_dir(x, fd)
+    shutil.rmtree(work, ignore_errors=True)
+    if os.path.lexists(work):
+        sys.stderr.write(f"llm-panel: WARNING could not delete a judge's copy at {work}\n")
+
+
+def python_roots(exe):
+    """The directories a judge must be able to read to run `exe` with its packages.
+
+    Raises ValueError when it does not run, or when reading it would mean reading $HOME."""
+    exe = os.path.expanduser(exe)
+    if os.sep not in exe:
+        exe = shutil.which(exe) or exe
+    exe = os.path.abspath(exe)
+    try:
+        p = subprocess.run([exe, "-I", "-c", "import json, sys; print(json.dumps("
+                            "[sys.prefix, sys.base_prefix, sys.exec_prefix]))"],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        roots = json.loads(p.stdout)
+        if p.returncode or not (isinstance(roots, list) and all(isinstance(x, str) for x in roots)):
+            raise ValueError(f"exit {p.returncode}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"{exe} did not run as a Python interpreter ({e})") from None
+    home = os.path.realpath(os.path.expanduser("~"))
+    out = set()
+    for root in set(roots):
+        real = os.path.realpath(root)
+        if real == "/usr" or real.startswith("/usr/"):
+            continue                          # every judge's sandbox has the system paths
+        if home == real or home.startswith(real.rstrip("/") + "/"):
+            raise ValueError(f"{exe} lives in {root}, which contains your home folder; use an "
+                             f"environment in a directory of its own")
+        if re.search(r"[*?\[\]{}\n]", root + real):
+            raise ValueError(f"{root}: a sandbox rule cannot name a path with these characters")
+        out |= {root, real}
+
+    def visible(p):
+        return any(p.startswith(d.rstrip("/") + "/") for d in ("/usr", *out))
+    if not visible(exe):                      # a link or launcher in ~/.local/bin, say
+        if not visible(os.path.realpath(exe)):
+            raise ValueError(f"{exe} starts a Python that lives elsewhere, and a judge could not "
+                             f"see the launcher; name the interpreter itself")
+        exe = os.path.realpath(exe)
+    return exe, sorted(out)
+
+
+def run_code_setup(judges, repo, where, python, max_gb):
+    """Everything --run-code settles before a judge is asked. `where` is the directory the
+    copies will go under. Raises ValueError."""
+    able = [j for j in judges if ROSTER[j][0] in RUN_CODE_KINDS]
+    if not able:
+        raise ValueError(f"--run-code: none of {', '.join(judges)} can run code; only "
+                         f"{' and '.join(RUN_CODE_KINDS)} judges have a sandbox for it")
+    exe, roots = python_roots(python) if python else (None, [])
+    plan = copy_plan(repo)
+    if not plan["bytes"] <= max_gb * 2 ** 30:       # `not <=`: nan must refuse too
+        raise ValueError(f"--run-code copies the folder once per judge, and {repo} holds "
+                         f"{plan['bytes'] / 2 ** 30:.1f} GB (limit {max_gb:g}). Point --cwd at "
+                         f"the part under review, or raise --copy-max-gb")
+    where = pathlib.Path(where)
+    while not where.exists():
+        where = where.parent
+    free = shutil.disk_usage(where).free
+    if plan["bytes"] * len(able) > 0.8 * free:
+        raise ValueError(f"--run-code needs {plan['bytes'] * len(able) / 2 ** 30:.1f} GB for "
+                         f"{len(able)} copies and {where} has {free / 2 ** 30:.1f} GB "
+                         f"free")
+    return {"judges": able, "python": exe, "roots": roots, "plan": plan}
+
+
+def _some(names, n=12):
+    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
+
+
+def run_code_brief(rc, kind):
+    """What a judge with a copy is told, ahead of the question."""
+    out = [f"{rel} ({why})" for rel, why in rc["plan"]["left_out"]]
+    if kind == "agy":
+        out.append("any AGENTS.md or GEMINI.md, any .agents, .agent or .gemini folder, and "
+                   "links to them (withheld)")
+    py = (f"Python with the user's packages is {rc['python']}; plain `python3` has only the "
+          f"standard library." if rc["python"] else "`python3` is the system's, with no "
+          "packages added.")
+    return ("You can run code for this question. The current directory is a throwaway copy of "
+            "the folder under review: read, write and run anything in it; nothing you change "
+            f"reaches the original. {py} There is no network. Where a claim can be checked by "
+            "computing it from the data or by running the code, do that instead of reasoning "
+            "about it, and test your check on a case whose answer you know. Say which findings "
+            "you computed and which you only read. Save the code behind each finding as a file "
+            "in the current directory, not in /tmp or inline: those files are kept for the "
+            "person who asked, and nothing else is. Cite files by path relative to this folder."
+            + (f" Not in your copy: {_some(out)}." if out else "") + "\n\n---\n\n")
+
+
+# --- the agy judge's box (2026-12-21) ------------------------------------------------------
+# agy 1.6.1's own terminal sandbox stays on, and is not enough here. Measured with a command it
+# ran: ~/.ssh and other projects were hidden, but ~/.cache was mounted READ-WRITE -- that is
+# llm-panel's own runs (the other judges' answers) and ~/.cache/huggingface/token -- and
+# ~/.local/bin and ~/.local/lib were readable. So the whole CLI runs in a bubblewrap box with an
+# empty home, the tree, system paths and, for --run-code, the chosen Python. Then:
+#   agy itself     sees its login (an in-memory copy; the box dies with it) and the network
+#   its commands   see neither: agy's sandbox gives them their own pid, net, user and mount
+#                  namespaces, and a deny rule keeps its file tools off the login too
+AGY_STATE = pathlib.Path(os.path.expanduser("~/.gemini/antigravity-cli"))
+# The second file is empty, and without it agy reports "not logged into Antigravity".
+AGY_LOGIN = ("antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session")
+AGY_HOME = "/judge"                     # $HOME in the box: no user name, nothing in it
+BOX_TREE = "/work/tree"
+AGY_LEVELS = {"max": "xhigh"}           # agy model ids stop at xhigh
+
+
+def agy_unavailable():
+    """Why an agy judge cannot be boxed here, or None."""
+    if not shutil.which("bwrap"):
+        return ("agy judges run only inside a bubblewrap box, and `bwrap` is not on PATH "
+                "(`apt install bubblewrap`). agy's own sandbox leaves ~/.cache readable and "
+                "writable, which holds the other judges' answers.")
+    if not (AGY_STATE / AGY_LOGIN[0]).is_file():
+        return (f"no agy login at {AGY_STATE / AGY_LOGIN[0]}: run `agy` once and sign in. (A "
+                f"login agy keeps in a desktop keyring cannot be passed into the box.)")
+    return None
+
+
+def agy_settings(writable):
+    """--settings for an agy judge. The box is the boundary; these rules exist because of what
+    headless agy does with a tool call it would have ASKED about: it stops the whole run, exits
+    0 and answers nothing. An allow or a deny lets it carry on (measured on 1.6.1: one read of
+    a path outside the workspace cost the entire answer). `proceed-in-sandbox` is the same rule
+    for commands."""
+    writes = {"allow": [f"write_file({BOX_TREE})", "write_file(/tmp)"],
+              "deny": [f"write_file({AGY_HOME})"]} if writable else \
+             {"allow": [], "deny": ["write_file(*)"]}
+    return json.dumps({"toolPermission": "proceed-in-sandbox", "enableTerminalSandbox": True,
+                       "permissions": {
+                           "allow": ["read_file(*)"] + writes["allow"],
+                           "deny": [f"read_file({AGY_HOME}/.gemini)", "read_url(*)",
+                                    "execute_url(*)", "download_url(*)", "mcp(*)"]
+                           + writes["deny"]}})
+
+
+def agy_masks(repo):
+    """(bwrap args, names) hiding secret-named and instruction files in a tree mounted as is."""
+    root = os.path.realpath(repo)
+    hide, names = {}, []                     # relpath -> is it a directory
+    for rel, e, kind in tree_entries(root, skip=frozenset()):
+        if e is None or not (kind == "secret" or e.name.lower() in AGY_INSTRUCTIONS):
+            continue
+        if any(hide.get(str(p)) for p in pathlib.PurePath(rel).parents):
+            continue                          # in a directory that is hidden whole
+        if e.is_symlink():
+            # A mount lands on a link's TARGET, so hide that (`AGENTS.md -> CLAUDE.md` is
+            # common). A target outside the tree is not the reviewed project's file: it is
+            # either absent from the box or a system file.
+            real = os.path.realpath(e.path)
+            if real == root or not real.startswith(root + "/") or not os.path.exists(real):
+                continue
+            names.append(rel)
+            rel = os.path.relpath(real, root)
+        names.append(rel)
+        hide[rel] = os.path.isdir(os.path.join(root, rel))
+    names = list(dict.fromkeys(names))
+    args = []
+    for rel, isdir in sorted(hide.items()):
+        # Nothing exists under a directory that is already hidden, so nothing can be mounted.
+        if any(hide.get(str(p)) for p in pathlib.PurePath(rel).parents):
+            continue
+        args += ["--tmpfs", f"{BOX_TREE}/{rel}"] if isdir else \
+                ["--ro-bind", "/dev/null", f"{BOX_TREE}/{rel}"]
+    return args, names
+
+
+def agy_box_args(tree, writable, exe, roots, login_fds, masks=()):
+    """The bwrap arguments for one agy judge: an allowlist, so a new secret location in $HOME
+    is absent by default rather than readable until someone names it."""
+    a = ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+         "--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"]
+    for d in ("bin", "sbin", "lib", "lib32", "lib64"):
+        if os.path.islink(f"/{d}"):
+            a += ["--symlink", os.readlink(f"/{d}"), f"/{d}"]
+        elif os.path.isdir(f"/{d}"):
+            a += ["--ro-bind", f"/{d}", f"/{d}"]
+    a += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run"]
+    for f in ("passwd", "group", "hosts", "nsswitch.conf", "resolv.conf", "ld.so.cache",
+              "localtime", "ssl", "ca-certificates", "pki", "alternatives"):
+        if os.path.exists(f"/etc/{f}"):
+            a += ["--ro-bind", os.path.realpath(f"/etc/{f}"), f"/etc/{f}"]
+    for var in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        p = os.environ.get(var)
+        if p and os.path.isabs(p) and os.path.exists(p):
+            a += ["--ro-bind", p, p]
+    state = f"{AGY_HOME}/.gemini/antigravity-cli"
+    a += ["--perms", "0700", "--tmpfs", AGY_HOME, "--dir", state]
+    for name, fd in zip(AGY_LOGIN, login_fds):
+        a += ["--perms", "0600", "--file", str(fd), f"{state}/{name}"]
+    for r in roots:
+        a += ["--ro-bind", r, r]
+    a += ["--ro-bind", exe, "/opt/agy/agy",
+          "--bind" if writable else "--ro-bind", str(tree), BOX_TREE, *masks,
+          "--chdir", BOX_TREE]
+    return a
+
+
+def agy_env():
+    """scrubbed_env, minus everything that names a place in the real home."""
+    env = {k: v for k, v in scrubbed_env("agy").items()
+           if not k.startswith("XDG_") and k not in ("TMPDIR", "SHELL")}
+    env.update(HOME=AGY_HOME, PATH="/opt/agy:/usr/local/bin:/usr/bin:/bin",
+               USER="judge", LOGNAME="judge")
+    return env
+
+
+def agy_model(model, effort):
+    """agy takes the level in the model id and rejects a different --effort beside it."""
+    if not effort:
+        return model
+    base = re.sub(r"-(?:none|low|medium|high|xhigh|max)$", "", model)
+    return f"{base}-{AGY_LEVELS.get(effort, effort)}"
+
+
+def run_agy(tree, writable, model, prompt, timeout, roots, masks=()):
+    """One boxed `agy -p`. Returns the CompletedProcess."""
+    exe = shutil.which(BINARY["agy"])
+    if not exe:
+        raise FileNotFoundError(2, "No such file or directory", BINARY["agy"])
+    fds = []
+    try:
+        for name in AGY_LOGIN:
+            p = AGY_STATE / name
+            fds.append(os.open(p if p.is_file() else os.devnull, os.O_RDONLY))
+        box = agy_box_args(tree, writable, os.path.realpath(exe), roots, fds, masks)
+        # Through a file descriptor: a tree with thousands of masked files would not fit argv.
+        # Not os.memfd_create: uv's standalone CPython builds do not have it.
+        import tempfile as _tfb
+        with _tfb.TemporaryFile() as fh:
+            fh.write(b"".join(os.fsencode(x) + b"\0" for x in box))
+            fh.seek(0)
+            argfd = os.dup(fh.fileno())
+        fds.append(argfd)
+        cmd = ["bwrap", "--args", str(argfd), "--", "/opt/agy/agy", "--sandbox",
+               "--settings", agy_settings(writable), "--model", model,
+               "--output-format", "json", "-p", prompt]
+        return run_judge(cmd, timeout, capture_output=True, text=True, cwd="/",
+                         stdin=subprocess.DEVNULL, env=agy_env(), pass_fds=fds)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
 
 
 def claude_judge_settings():
@@ -1182,6 +1640,8 @@ def carries_memory(kind, session_file, repo):
         return bool(codex_session_id(session_file, repo))
     if kind == "ollama":
         return bool(ollama_context(session_file))
+    if kind == "agy":
+        return False            # its conversations live in the box and go with it
     return bool(read_session(session_file))
 
 
@@ -1724,10 +2184,37 @@ def vision_verdict(text, needle):
 
 def ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
         keep_alive="60s", peers=1, live_path=None, effort=None, images=None,
-        vision_check=None, material_dir=None, material_shared=False):
-    """Wrapper: run the transport, then ENFORCE the vision check if one was asked for."""
-    res = _ask(name, prompt, repo, timeout, agent, session_file, keep_alive, peers,
-               live_path, effort, images, vision_check, material_dir, material_shared)
+        vision_check=None, material_dir=None, material_shared=False, run_code=None):
+    """Wrapper: run the transport, then ENFORCE the vision check if one was asked for.
+
+    `run_code` is run_code_setup's dict plus "dir", the run directory. A judge it covers works
+    in a copy under there, which is gone when this returns; what the judge wrote is kept."""
+    work = copied = None
+    if run_code and ROSTER[name][0] in RUN_CODE_KINDS:
+        work = pathlib.Path(run_code["dir"]) / "copies" / f"{name}-{secrets.token_hex(4)}"
+        on_exit(drop_copy, work)
+        copied = []                            # stage_copy's record, once the copy is whole
+    try:
+        res = _ask(name, prompt, repo, timeout, agent, session_file, keep_alive, peers,
+                   live_path, effort, images, vision_check, material_dir, material_shared,
+                   run_code if work else None, work, copied)
+        if copied:
+            keep = pathlib.Path(run_code["dir"]) / f"{name}.code"
+            n = 2
+            while keep.exists():               # the rebuttal round keeps its own
+                keep = keep.with_name(f"{name}.code-{n}")
+                n += 1
+            kept, dropped = keep_judge_files(work, copied[0], keep)
+            res["meta"]["code"] = {"dir": str(keep) if kept else None, "files": kept,
+                                   "not_kept": dropped}
+    finally:
+        if work and os.path.lexists(work):
+            drop_copy(work)
+        if work:
+            try:
+                work.parent.rmdir()            # only when it was the last copy
+            except OSError:
+                pass
     if images and vision_check and res["status"] == "ok":
         saw, why = vision_verdict(res["text"], vision_check)
         if not saw:
@@ -1741,7 +2228,8 @@ def ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
 
 def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
          keep_alive="60s", peers=1, live_path=None, effort=None, images=None,
-         vision_check=None, material_dir=None, material_shared=False):
+         vision_check=None, material_dir=None, material_shared=False, run_code=None,
+         work=None, copied=None):
     """Return a result dict. Never raises -- a judge's failure is data, not an exception.
 
     status: "ok" | "refused" (the model/provider said no) | "harness" (our plumbing broke).
@@ -1750,7 +2238,21 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
     t0 = time.time()
     # A prompt beginning with `-` is parsed by the child CLI as an OPTION: the judge never
     # sees the question and the CLI prints its own help or an argument error.
-    if kind in ("codex", "claude", "opencode") and prompt.startswith("-"):
+    if run_code:
+        prompt = run_code_brief(run_code, kind) + prompt
+    masks = []
+    if kind == "agy" and not work:
+        masks, _hidden = agy_masks(repo)
+        if _hidden:
+            prompt = (f"These files exist but are withheld from you, so they open as empty "
+                      f"or not at all: {_some(_hidden)}. Do not report that as a defect.\n\n---\n\n{prompt}")
+    # A shared prompt that was spilled names the file under `repo`. This judge sees the tree
+    # somewhere else, and would answer from the 2 KB excerpt with nothing marked wrong.
+    _host_dir = f"{repo}/{MATERIAL_DIRNAME}"
+    _seen_dir = (f"{BOX_TREE if kind == 'agy' else work}/{MATERIAL_DIRNAME}"
+                 if kind == "agy" or work else _host_dir)
+    prompt = prompt.replace(_host_dir, _seen_dir)
+    if kind in CLI_KINDS and prompt.startswith("-"):
         prompt = "\n" + prompt
     if images and vision_check:
         # The needle is NOT named here. Naming it let a judge that never received the image
@@ -1762,7 +2264,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
     # The size check sits AFTER every mutation of `prompt`. It used to run first, so a
     # 131,071-byte prompt passed, then gained the leading newline or the vision preamble and
     # died at E2BIG with a bare OSError -- the exact failure the check exists to replace.
-    if kind in ("codex", "claude", "opencode"):
+    if kind in CLI_KINDS:
         nbytes = len(prompt.encode("utf-8"))
         if nbytes >= MAX_ARGV_BYTES:
             # Spill to a file the judge can read rather than refusing outright. Refusing was
@@ -1781,10 +2283,10 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             # A file pointer is also useless to a transport with no filesystem: ollama and
             # orvision judges would receive a 2 KB excerpt and a path they cannot open, and
             # whatever prose came back was recorded as a complete `ok` answer.
-            if material_dir is not None and material_shared and kind in ("codex", "claude",
-                                                                        "opencode"):
+            if material_dir is not None and material_shared and kind in CLI_KINDS:
                 try:
                     prompt = spill_material(prompt, material_dir, shared=True)
+                    prompt = prompt.replace(str(material_dir), _seen_dir)
                 except OSError as e:
                     # `_ask` promises never to raise: a judge's failure is data. mkdir and
                     # write_text raise on a read-only tree, or when .llm-panel-material
@@ -1810,6 +2312,53 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
                       f"over the raw API). Use vis-grok / vis-kimi / vis-gemini / vis-gpt or "
                       f"a claude judge for visual questions.", time.time() - t0)
     try:
+        if work:
+            # After the spill above, so the copy has the material file in it.
+            copied.append(stage_copy(repo, work, AGY_INSTRUCTIONS if kind == "agy"
+                                     else frozenset()))
+        roots = run_code["roots"] if run_code else []
+        if kind == "agy":
+            why = agy_unavailable()
+            if why:
+                return result(name, "harness", why, time.time() - t0)
+            r = run_agy(work or os.path.realpath(repo), bool(work), agy_model(model, effort),
+                        prompt, timeout, roots, masks)
+            try:
+                d = json.loads(r.stdout)
+            except ValueError:
+                d = {}
+            if not isinstance(d, dict):
+                d = {}
+            u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+            meta = {"tokens": {"input": (u.get("input_tokens") or 0)
+                                        + (u.get("cache_read_tokens") or 0),
+                               "output": u.get("output_tokens") or 0},
+                    "billing": "subscription"}
+            # agy links files by their path in the box; make those relative to the tree.
+            text = str(d.get("response") or "").strip()
+            text = text.replace(f"file://{BOX_TREE}/", "").replace(f"{BOX_TREE}/", "")
+            state = d.get("status")
+            if r.returncode == 0 and state == "SUCCESS" and text:
+                return result(name, "ok", text, time.time() - t0, meta)
+            said = str(d.get("error") or "").strip() or strip_ansi(r.stderr or "").strip()[-500:]
+            limited, reset = is_usage_limit(said)
+            if limited:
+                meta.update(limit=True, reset_hint=reset, provider_said=said)
+                return result(name, "unavailable", f"agy usage limit reached. Provider said: "
+                              f"{said}", time.time() - t0, meta)
+            _st = provider_unavailable_status(said)
+            if _st:
+                return _classify_error(name, {"name": f"agy exited {r.returncode}: provider "
+                                              f"status", "status": _st, "message": said},
+                                       time.time() - t0, meta, peers)
+            if text:
+                meta["note"] = f"agy exited {r.returncode} with status {state!r}"
+                return result(name, "incomplete", text, time.time() - t0, meta)
+            # A tool call no rule covers ends the run with exit 0 and no answer; the reason,
+            # naming the permission, is on stderr (see agy_settings).
+            return result(name, "harness", f"agy exited {r.returncode} (status {state!r}) with "
+                          f"no answer: {said or 'nothing on stderr'}", time.time() - t0, meta)
+
         if kind == "codex":
             # `exec resume` accepts no -C: it inherits cwd from the recorded session, and
             # passing it is an error. Hence two flag sets.
@@ -1819,12 +2368,14 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             # The sandbox is the llm-panel permission profile (codex_sandbox_args), passed
             # as `-c` to fresh and resumed sessions alike; a config that would make codex
             # ignore it is a harness failure, never an unconfined judge.
-            conflict = codex_config_conflict(repo)
+            tree = str(work or repo)
+            conflict = codex_config_conflict(tree)
             if conflict:
                 return result(name, "harness", conflict, time.time() - t0)
             base = ["--json", "--skip-git-repo-check",
                     "-c", f"model_reasoning_effort={effort or 'high'}",
-                    *codex_sandbox_args(codex_install_root()), *codex_repo_skill_args(repo)]
+                    *codex_sandbox_args(codex_install_root(), bool(work), roots),
+                    *codex_repo_skill_args(tree)]
             # `exec resume` inherits the RECORDED cwd, so resuming an id we cannot vouch for
             # silently hands the judge whatever tree that session was created in. We therefore
             # store a marker beside the id and refuse to resume unless WE created it, in the
@@ -1834,7 +2385,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             if sid:
                 cmd = ["codex", "exec", "resume"] + base + ["-m", model, sid, prompt]
             else:
-                cmd = ["codex", "exec"] + base + ["-C", repo, "-m", model, prompt]
+                cmd = ["codex", "exec"] + base + ["-C", tree, "-m", model, prompt]
             r = run_judge(cmd, timeout, capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, env=scrubbed_env("codex"))
             if r.returncode != 0:
@@ -2563,6 +3114,34 @@ REBUT_INSTRUCTIONS = (
 
 # New feature, not a bug fix: ROOT_CAUSE_OK
 # Filesystem writes below are read back live after a real run: # BOUNDARY_OK
+def code_note(r):
+    """The report's line on what a judge that could run code left behind, or nothing."""
+    code = (r["meta"].get("code") or {}) if r["status"] in ("ok", "incomplete") else {}
+    if not code:
+        return []
+    lost = (f"{code['not_kept']} more were not kept (limits: {KEEP_FILES} files, "
+            f"{KEEP_EACH // 2 ** 20} MB each, {KEEP_TOTAL // 2 ** 20} MB in all)"
+            if code["not_kept"] else "")
+    if code["dir"]:
+        return [f"_Could run code. The {code['files']} file(s) it wrote: `{code['dir']}`"
+                + (f"; {lost}" if lost else "") + "_", ""]
+    if lost:
+        return [f"_Could run code; {lost.replace(' more', ' file(s)')}._", ""]
+    return ["_Could run code; it left no files._", ""]
+
+
+def count_positions(text):
+    """How many of each rebuttal label a judge used, one per line that starts with it.
+
+    Colon OR em/en dash, with an optional qualifier. The old rf"^\\s*\\**{k}:" counted 3 of one
+    judge's 57 positions because it wrote "MISSED \u2014 ..." rather than "MISSED: ...", and
+    until 2026-12-21 a judge that wrote them as a bullet list was not counted at all. A bare
+    hyphen after the label is excluded on purpose ("REJECT-worthy ...")."""
+    return {k: len(re.findall(rf"^\s*(?:[-*+]\s+)?\**{k}\**[^:\u2014\u2013\n]{{0,24}}?[:\u2014\u2013]\s",
+                              text, re.M | re.I))
+            for k in ("UPHOLD", "REJECT", "CONCEDE", "MISSED")}
+
+
 def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, live=False,
                   effort=None, images=None, progress=None):
     """Round 2: each judge answers the OTHERS' findings. Round 1 is never overwritten.
@@ -2638,12 +3217,13 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
         # review is replayed in the prompt instead, so it keeps its context without
         # the thread ever recording what its rivals said.
         # A judge that cannot read a file gets the material itself, however big.
-        _base = base if ROSTER[me][0] in ("codex", "claude", "opencode") else prompt
+        _base = base if ROSTER[me][0] in CLI_KINDS else prompt
         prompts[me] = (f"{_base}\n\n---\n\nYour own review was:\n\n{results[me]['text']}"
                        f"\n\n---\n\n{REBUT_INSTRUCTIONS}{blocks}")
         r = ask(me, prompts[me], repo, timeout, agent, None, "60s",
                 sum(1 for k in answered if provider_of(k) == provider_of(me)),
-                None, effort, images, None, None)   # None: see spill_material's gate
+                None, effort, images, None, None,   # None: see spill_material's gate
+                run_code=RUN_CODE)
         emit(rundir, me, prompts[me], r, live, tag=".rebuttal")
         landed[me] = r
         return r
@@ -2667,7 +3247,7 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
            + ", ".join(f"Reviewer {letters[j]} = {j}" for j in answered), ""]
     for j in answered:
         r = rebuts[j]
-        out += [f"\n### {j} (Reviewer {letters[j]}) responds — {r['secs']}s", ""]
+        out += [f"\n### {j} (Reviewer {letters[j]}) responds — {r['secs']}s", "", *code_note(r)]
         # Mirror the main renderer. It used to print anything that was not ok/refused
         # as "our harness failed", so a rate-limited rebuttal was blamed on us and an
         # `incomplete` one had its partial text thrown away.
@@ -2691,12 +3271,7 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
     for j in answered:
         if rebuts[j]["status"] != "ok":
             continue
-        # Colon OR em/en dash, with an optional qualifier. The old rf"^\s*\**{k}:" counted
-        # 3 of one judge's 57 positions because it wrote "MISSED — ..." rather than
-        # "MISSED: ...". A bare hyphen is excluded on purpose ("REJECT-worthy ...").
-        counts = {k: len(re.findall(rf"^\s*\**{k}\**[^:\u2014\u2013]{{0,24}}?\s*[:\u2014\u2013]\s",
-                                    rebuts[j]["text"], re.M | re.I))
-                  for k in ("UPHOLD", "REJECT", "CONCEDE", "MISSED")}
+        counts = count_positions(rebuts[j]["text"])
         if any(counts.values()):
             tally[j] = counts
     if tally:
@@ -3003,7 +3578,7 @@ def _phase_record(r):
             "secs": r.get("secs") if isinstance(r.get("secs"), (int, float)) else None,
             "cost": meta.get("cost"), "billing": meta.get("billing"),
             "tokens": {"input": tok.get("input"), "output": tok.get("output")},
-            "note": meta.get("note")}
+            "note": meta.get("note"), "code": meta.get("code")}
 
 
 def _judge_record(name, r, rundir):
@@ -3931,11 +4506,22 @@ def main():
                          "(--variant, provider-specific). ollama models have no "
                          "equivalent and ignore it. Default: codex stays at high, "
                          "the others use their own defaults")
+    ap.add_argument("--run-code", action="store_true",
+                    help="give each codex and agy judge its own throwaway copy of --cwd and let "
+                         "it run code there, so it can recompute a claim from the data. The "
+                         "original is never writable; other judges still only read. What a "
+                         "judge wrote is kept in the run directory. Not with --thread")
+    ap.add_argument("--code-python", metavar="PATH",
+                    help="with --run-code, a Python interpreter whose environment those judges "
+                         "may read (default: code_python in the roster config, else the "
+                         "system python3)")
+    ap.add_argument("--copy-max-gb", type=float, default=2.0, metavar="GB",
+                    help="refuse --run-code when the folder is larger than this (default 2)")
     ap.add_argument("--timeout", type=int, default=None,
                     help="seconds per judge before its process group is killed")
     a = ap.parse_args()
 
-    global STATE, STREAM_ECHO
+    global STATE, STREAM_ECHO, RUN_CODE
     STREAM_ECHO = a.stream
     if fcntl is None:
         # After parse_args on purpose: --help and --version still work anywhere.
@@ -4003,6 +4589,7 @@ def main():
         }, indent=2))
         print(f"\ntransport must be one of: {', '.join(sorted(TRANSPORTS))}")
         print("family is optional and only labels the judge in panel-report.")
+        print("'code_python' (optional, top level) is the Python --run-code judges may use.")
         print("null deletes a shipped judge.  'default' replaces the panel run when")
         print("--judges is absent.  A malformed config is fatal and names the bad key:")
         print("falling back to the built-in roster would run a panel you did not ask for.")
@@ -4026,8 +4613,9 @@ def main():
             print(f"{'*' if n in DEFAULT else ' '}{n:<14}{k:<11}{m}{flag}")
         print("\n* = in the default roster.  This listing is OFFLINE -- it reports what is")
         print("configured, not what answers today.  Run --check to actually ping them.")
-        print("codex/opencode judges can READ the repo; ollama judges answer from the")
-        print("prompt alone (no tool loop), so they cannot verify a claim against code.")
+        print("codex, opencode, claude and agy judges can READ the repo; ollama judges answer")
+        print("from the prompt alone (no tool loop), so they cannot verify a claim against code.")
+        print("With --run-code, codex and agy judges can also run code in a copy of it.")
         for _var, _src in sorted(_LOADED_FROM.items()):
             print(f"{_var} was read from {_src} (not in the environment)")
         # Same root cause once more: FROM_CONFIG records only judges the config ADDED, so
@@ -4224,6 +4812,29 @@ def main():
     # no `claude`, found the 14 below firing first on control 25.3's hostile tree.
     enforce_trust(judges, a.synthesize, repo, a.agent, a.unsafe_agent)
 
+    if a.code_python and not a.run_code:
+        die("--code-python is for --run-code; without it no judge runs your Python")
+    if a.run_code:
+        if a.thread:
+            die("--run-code does not combine with --thread: each judge's copy is deleted when "
+                "it answers, and a resumed session would point at a folder that is gone")
+        try:
+            RUN_CODE = run_code_setup(judges, repo, outdir,
+                                      a.code_python or OPTIONS.get("code_python"),
+                                      a.copy_max_gb)
+        except ValueError as e:
+            die(str(e))
+        _rest = [j for j in judges if j not in RUN_CODE["judges"]]
+        _plan = RUN_CODE["plan"]
+        sys.stderr.write(f"llm-panel: {', '.join(RUN_CODE['judges'])} can run code, each in "
+                         f"its own copy ({_plan['files']:,} files, "
+                         f"{_plan['bytes'] / 2 ** 20:,.1f} MB)"
+                         + (f"; {', '.join(_rest)} can only read" if _rest else "") + "\n")
+        _links = [x for x, why in _plan["left_out"] if why == "link out of the folder"]
+        if _links:
+            sys.stderr.write(f"llm-panel: WARNING not in the copies, because they are links to "
+                             f"outside the folder: {_some(_links)}\n")
+
     _dead = [j for j in judges
              if ROSTER[j][0] in BINARY and not shutil.which(BINARY[ROSTER[j][0]])]
     if _dead and len(_dead) == len(judges):
@@ -4266,6 +4877,8 @@ def main():
     except OSError as e:
         die(f"cannot write the run directory {rundir}: {e.strerror or e}. Point "
             f"XDG_CACHE_HOME at somewhere writable.")
+    if RUN_CODE:
+        RUN_CODE["dir"] = str(rundir.resolve())      # bwrap starts elsewhere
     # Whatever ends this process -- sys.exit, an exception, Ctrl-C -- the reviewed tree is
     # left as it was found and no judge keeps running on quota after we are gone.
     on_exit(_cleanup_material, repo)
@@ -4311,11 +4924,11 @@ def main():
         # two `--thread design` calls to vis-gpt are unrelated fresh completions. Saying so
         # is the fix; replaying history into a stateless chat/completions call is a feature.
         # Raised by codex.
-        _novis = [j for j in judges if ROSTER[j][0] == "orvision"]
+        _novis = [j for j in judges if ROSTER[j][0] in ("orvision", "agy")]
         if _novis:
             sys.stderr.write(f"llm-panel: WARNING --thread does NOT apply to "
-                             f"{', '.join(_novis)}: the vision transport keeps no session, "
-                             f"so each turn starts fresh for those judges.\n")
+                             f"{', '.join(_novis)}: the vision and agy transports keep no "
+                             f"session, so each turn starts fresh for those judges.\n")
         turn = len(list(tdir.glob("turn-*.md"))) + 1
         sys.stderr.write(f"llm-panel: thread '{a.thread}', turn {turn} — "
                          f"{len(resuming)} judge(s) resuming, {len(judges)-len(resuming)} starting "
@@ -4355,7 +4968,8 @@ def main():
                       sessions.get(j), a.keep_alive,
                       peers[provider_of(j)],
                       rundir / f"{j}.live.md", a.effort, a.image, a.vision_check,
-                      pathlib.Path(repo) / MATERIAL_DIRNAME, True): j for j in judges}
+                      pathlib.Path(repo) / MATERIAL_DIRNAME, True, RUN_CODE): j
+            for j in judges}
     # Heartbeat. ollama and claude judges stream token-by-token; opencode emits
     # its whole answer as ONE json text event and codex only emits item.completed,
     # so for THOSE the honest live signal is "still working, N seconds in" rather
@@ -4428,6 +5042,7 @@ def _after_round_one(a, judges, results, repo, rundir, stamp, sessions, _fp_befo
         note = cost_note(r["meta"])
         head = f"\n---\n\n## {j}  (`{model}`) — {r['secs']}s" + (f", {note}" if note else "")
         lines += [head, ""]
+        lines += code_note(r)
         if r["status"] == "ok":
             lines += [r["text"], ""]
         elif r["status"] == "incomplete":
