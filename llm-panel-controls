@@ -3888,26 +3888,45 @@ with section("35.6 --run-code refuses what it cannot do safely"):
           "can run code" in _err35(lp.run_code_setup, ["claude-opus"], str(_tree35), _d35, None, 2), True)
     check("35.6 a folder over the limit",
           "GB" in _err35(lp.run_code_setup, ["codex"], str(_tree35), _d35, None, 1e-9), True)
+    check("35.6 a limit of nan refuses",
+          "GB" in _err35(lp.run_code_setup, ["codex"], str(_tree35), _d35, None, float("nan")), True)
     check("35.6 positive: the same folder under it",
           lp.run_code_setup(["codex", "claude-opus"], str(_tree35), _d35, None, 2)["judges"], ["codex"])
     _oh = os.environ["HOME"]
-    def _py35(prefix):                       # a stand-in interpreter reporting this prefix
-        f = _d35 / "fakepy"
-        f.write_text(f"#!/bin/sh\necho '{_json.dumps([str(prefix)] * 3)}'\n"); f.chmod(0o755)
+    def _py35(says, where, code=0):          # a stand-in interpreter printing `says`
+        where.mkdir(parents=True, exist_ok=True)
+        f = where / "fakepy"
+        f.write_text(f"#!/bin/sh\necho '{_json.dumps(says)}'\nexit {code}\n"); f.chmod(0o755)
         return str(f)
     try:
         # An environment that CONTAINS the home folder would hand a judge all of it.
         os.environ["HOME"] = str(_home35)
         check("35.6 a Python whose folder is, or holds, $HOME",
-              ["contains your home" in _err35(lp.python_roots, _py35(x)) for x in (_d35, _home35, "/")],
-              [True, True, True])
-        (_home35 / "env").mkdir()
+              ["contains your home" in _err35(lp.python_roots, _py35([str(x)] * 3, _d35))
+               for x in (_d35, _home35, "/")], [True, True, True])
+        _env = _home35 / "env"
+        _good = _py35([str(_env)] * 3, _env / "bin")
+        _roots = sorted({str(_env), os.path.realpath(_env)})
         check("35.6 positive: an environment inside $HOME is accepted, and only it is readable",
-              lp.python_roots(_py35(_home35 / "env"))[1],
-              sorted({str(_home35 / "env"), os.path.realpath(_home35 / "env")}))
-        check("35.6 positive: a system Python needs nothing extra", lp.python_roots(_py35("/usr"))[1], [])
+              lp.python_roots(_good), (_good, _roots))
+        # A judge sees the environment, not a shim beside it (uv puts one in ~/.local/bin).
+        (_home35 / "shim").symlink_to(_good)
+        check("35.6 a link to the interpreter is replaced by the interpreter",
+              lp.python_roots(str(_home35 / "shim")), (os.path.realpath(_good), _roots))
+        check("35.6 a launcher script outside the environment is refused",
+              "name the interpreter itself" in _err35(lp.python_roots, _py35([str(_env)] * 3, _d35)), True)
+        os.environ["PATH"] = f"{_env / 'bin'}:{_old35[0]}"
+        check("35.6 a bare name is looked up on PATH", lp.python_roots("fakepy")[0], _good)
+        check("35.6 output that is not an interpreter's is refused, not a crash",
+              ["did not run" in _err35(lp.python_roots, _py35(x, _env / "b", c))
+               for x, c in ((123, 0), (None, 0), ([1], 0), ([str(_env)] * 3, 1))], [True] * 4)
+        _odd = _home35 / "odd[1]"; _odd.mkdir(); (_home35 / "plain").symlink_to(_odd)
+        check("35.6 a clean link to a path a sandbox rule cannot name",
+              "cannot name" in _err35(lp.python_roots, _py35([str(_home35 / "plain")] * 3, _odd)), True)
+        check("35.6 positive: a system Python needs nothing extra",
+              lp.python_roots("/usr/bin/python3")[1] if os.path.exists("/usr/bin/python3") else [], [])
     finally:
-        os.environ["HOME"] = _oh
+        os.environ["HOME"], os.environ["PATH"] = _oh, _old35[0]
     check("35.6 not a Python", "did not run" in _err35(lp.python_roots, "/bin/false"), True)
     for _args, _frag in ((["--run-code", "--thread", "t"], "--thread"), (["--code-python", "x"], "--run-code")):
         _p = _run_cli(["--judges", "codex", *_args, "q"])
@@ -3953,6 +3972,138 @@ with section("35.10 rebuttal positions are counted when written as a list"):
                              "CONCEDE: B5 -- I was wrong\nMISSED \u2014 B2\n"
                              "- REJECT-worthy, this one\nI would not REJECT: it holds\n"),
           {"UPHOLD": 1, "REJECT": 0, "CONCEDE": 1, "MISSED": 2})
+    check("35.10 a label does not reach over the line end",
+          lp.count_positions("CONCEDE\nnothing here; summary: ok\n")["CONCEDE"], 0)
+
+# From the six-judge review of the branch that added all this (2026-12-21).
+with section("35.11 a spilled prompt is named where each judge can open it, in round two too"):
+    _real_agy, _real_run = lp.run_agy, lp.run_judge
+    _got35 = {}
+    _host35 = f"{_tree35}/{lp.MATERIAL_DIRNAME}"
+    try:
+        lp.run_agy = lambda tree, w, m, prompt, *a, **k: (
+            _got35.update(p=prompt), _sp35.CompletedProcess([], 0, '{"status": "SUCCESS", "response": "x"}', ""))[1]
+        lp.run_judge = lambda cmd, *a, **k: (
+            _got35.update(p=" ".join(map(str, cmd))), _sp35.CompletedProcess(cmd, 1, "", "stop"))[1]
+        os.environ["PATH"], lp.AGY_STATE = f"{_bin35}:{_old35[0]}", _state35
+        _un, lp.agy_unavailable = lp.agy_unavailable, lambda: None
+        _rc = {"judges": ["agy-helium", "codex"], "python": None, "roots": [],
+               "plan": lp.copy_plan(str(_tree35)), "dir": str(_d35 / "run11")}
+        _seen = {}
+        for _j, _c in (("agy-helium", None), ("agy-helium", _rc), ("codex", _rc), ("codex", None)):
+            _got35.clear()
+            # As run_rebuttals calls it: the pointer is in the prompt, and no material_dir.
+            lp.ask(_j, f"read {_host35}/material-1.md", str(_tree35), 20, run_code=_c)
+            _seen[_j, bool(_c)] = re.search(r"read (\S+)/material-1", _got35["p"]).group(1)
+    finally:
+        lp.run_agy, lp.run_judge, lp.agy_unavailable = _real_agy, _real_run, _un
+        os.environ["PATH"], lp.AGY_STATE = _old35
+    check("35.11 agy, both modes: the box path", {_seen["agy-helium", x] for x in (True, False)},
+          {f"{lp.BOX_TREE}/{lp.MATERIAL_DIRNAME}"})
+    check("35.11 codex with a copy: the copy's path",
+          _seen["codex", True].startswith(str(_d35 / "run11/copies/codex-")), True)
+    check("35.11 positive: codex reading the folder itself keeps the real path", _seen["codex", False], _host35)
+
+with section("35.12 cleanup and keeping survive what a judge, or a full disk, does to the copy"):
+    def _copy35(name):
+        w = _d35 / name
+        return w, lp.stage_copy(str(_tree35), str(w))
+    for _m in (0o500, 0):
+        _w, _ = _copy35(f"root{_m}"); _w.chmod(_m); lp.drop_copy(str(_w))
+        check(f"35.12 a copy whose own folder is mode {_m:o} is deleted", _w.exists(), False)
+    # Ctrl-C runs the registered cleanups instead of ask()'s own.
+    _w, _ = _copy35("int"); (_w / "l").mkdir(); (_w / "l/f").write_text("x"); (_w / "l").chmod(0)
+    _regs, _on = [], lp.on_exit
+    _rj35 = lp._ask
+    try:
+        lp.on_exit = lambda f, *a: _regs.append((f, a))
+        lp._ask = lambda *a, **k: lp.result("codex", "ok", "x", 0)
+        lp.ask("codex", "q", str(_tree35), 5, run_code={**_rc, "dir": str(_d35 / "run12")})
+    finally:
+        lp.on_exit, lp._ask = _on, _rj35
+    _regs[0][0](str(_w), *_regs[0][1][1:])
+    check("35.12 the interrupt cleanup deletes a locked folder too", _w.exists(), False)
+
+    _w, _bf = _copy35("gone"); (_w / "mine.py").write_text("1"); (_w / "vanishes").write_text("1")
+    _te = lp.tree_entries
+    try:
+        def _racy(*a, **k):
+            for x in _te(*a, **k):
+                if x[0] == "vanishes":
+                    os.unlink(x[1].path)
+                yield x
+        lp.tree_entries = _racy
+        check("35.12 a file that vanishes mid-scan does not cost the rest",
+              lp.keep_judge_files(str(_w), _bf, str(_d35 / "kept2")), (1, 0))
+    finally:
+        lp.tree_entries = _te
+
+    _w, _bf = _copy35("total"); (_w / "one").write_text("123456"); (_w / "two").write_text("123456")
+    _kt, lp.KEEP_TOTAL = lp.KEEP_TOTAL, 10
+    try:
+        check("35.12 the limit on all files together", lp.keep_judge_files(str(_w), _bf, str(_d35 / "kept3")), (1, 1))
+    finally:
+        lp.KEEP_TOTAL = _kt
+
+    _cf, _calls = _sh35.copyfileobj, []
+    def _full(*a, **k):
+        _calls.append(1)
+        if len(_calls) > 2:
+            raise OSError(28, "No space left on device")
+        return _cf(*a, **k)
+    try:
+        _sh35.copyfileobj = _full
+        _r = lp.ask("codex", "q", str(_tree35), 5, run_code={**_rc, "dir": str(_d35 / "run13")})
+    finally:
+        _sh35.copyfileobj = _cf
+    check("35.12 a copy cut short: harness, and our own files are not kept as the judge's",
+          (_r["status"], _r["meta"].get("code"), (_d35 / "run13/codex.code").exists(), bool(_calls)),
+          ("harness", None, False, True))
+
+with section("35.13 a file swapped for a link while the copy runs is not followed"):
+    _vict = _d35 / "outside.txt"; _vict.write_text("OUTSIDE"); _vict.chmod(0o644)
+    _src = _d35 / "swap"; _src.mkdir(); (_src / "a.txt").write_text("a"); (_src / "b.txt").write_text("b")
+    _te = lp.tree_entries
+    try:
+        def _swap(*a, **k):
+            for x in list(_te(*a, **k)):
+                if x[0] == "a.txt":
+                    os.unlink(_src / "a.txt"); os.symlink(_vict, _src / "a.txt")
+                yield x
+        lp.tree_entries = _swap
+        lp.stage_copy(str(_src), str(_d35 / "swapped"))
+    finally:
+        lp.tree_entries = _te
+    check("35.13 the outside file is neither copied nor chmodded; the rest is copied",
+          (sorted(p.name for p in (_d35 / "swapped").iterdir()), _stat35.S_IMODE(_vict.stat().st_mode)),
+          (["b.txt"], 0o644))
+
+with section("35.14 what a judge is told, and what the report says, match what happened"):
+    _t = _d35 / "t14"; (_t / ".git").mkdir(parents=True); (_t / ".agents").mkdir(); (_t / "src").mkdir()
+    (_t / ".git/.env").write_text("S"); (_t / "src/m.py").write_text("m"); (_t / "AGENTS.md").symlink_to("/etc/hosts")
+    (_t / ".agents/AGENTS.md").symlink_to("../src"); (_t / "GEMINI.md").symlink_to("CONV.md")
+    (_t / "CONV.md").write_text("c"); (_t / "doc.md").symlink_to("CONV.md")
+    (_t / "lk").symlink_to(".git/config"); (_t / "locked").write_text("x"); (_t / "locked").chmod(0)
+    _args, _names = lp.agy_masks(str(_t))
+    check("35.14 a secret under .git is masked; a folder an unreachable link points at is not",
+          (f"{lp.BOX_TREE}/.git/.env" in _args, f"{lp.BOX_TREE}/src" in _args), (True, False))
+    check("35.14 only what is hidden is called hidden, link and target both",
+          sorted(_names), [".agents", ".git/.env", "CONV.md", "GEMINI.md"])
+    _lo = dict(lp.copy_plan(str(_t))["left_out"])
+    check("35.14 a link to something left out is not called a link out of the folder",
+          (_lo["lk"], _lo["AGENTS.md"]), ("link to something not copied", "link out of the folder"))
+    if os.geteuid():
+        check("35.14 an unreadable file is named", _lo.get("locked"), "unreadable")
+    (_t / "GEMINI.md").unlink(); (_t / "GEMINI.md").write_text("g"); (_t / "g.md").symlink_to("GEMINI.md")
+    lp.stage_copy(str(_t), str(_d35 / "c14"), lp.AGY_INSTRUCTIONS)
+    check("35.14 no dangling link to a withheld file; an ordinary link stays",
+          sorted(p.name for p in (_d35 / "c14").iterdir() if p.is_symlink()), ["doc.md"])
+    _note = lambda d, n, x: " ".join(lp.code_note({"status": "ok", "meta": {"code": {"dir": d, "files": n, "not_kept": x}}}))
+    check("35.14 files over the limits are reported even when none was kept",
+          ("left no files" in _note(None, 0, 0), "2 file(s) were not kept" in _note(None, 0, 2),
+           "left no files" in _note(None, 0, 2)), (True, True, False))
+    check("35.14 run.json carries round two's files",
+          lp._phase_record({"meta": {"code": {"dir": "/x.code-2"}}})["code"], {"dir": "/x.code-2"})
 _sh35.rmtree(_d35, ignore_errors=True)
 
 

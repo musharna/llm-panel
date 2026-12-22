@@ -74,7 +74,7 @@ reported as `harness`:
 | `recall/aacr-upstream` | runs the panel over AACR-Bench PRs and hands the findings to **upstream's** evaluator  |
 | `recall/aacr-score`    | invokes that evaluator, and refuses to report a number from a judge that isn't running |
 | `claimlib.py`          | the one measurement boundary: reviews → span-grounded observations                     |
-| `*-controls`           | the regression suites — 1346 controls, most of them tied to a defect that shipped      |
+| `*-controls`           | the regression suites — 1370 controls, most of them tied to a defect that shipped      |
 
 ## Beside the review bots
 
@@ -177,9 +177,9 @@ else it needs in `LLM_PANEL_PASS_ENV` (comma-separated).
 holds the reviewed tree, system paths and an empty home folder. agy's own sandbox stays on
 inside it but is not enough alone: on 1.6.1 it left `~/.cache` readable and writable, which is
 where earlier panels' answers are. agy sees its own login; the commands it runs see neither
-the login nor the network. agy has no switch to ignore `AGENTS.md`, `GEMINI.md` and
-`.agents/`, so those are withheld from it, and it is told so. Without `bwrap` an `agy` judge
-reports `harness` and does not run.
+the login nor the network. agy has no switch to ignore `AGENTS.md`, `GEMINI.md`, `.agents/`,
+`.agent/` and `.gemini/`, so those are withheld from it, and it is told so. Without `bwrap` an
+`agy` judge reports `harness` and does not run.
 
 ### Letting judges run code
 
@@ -427,7 +427,7 @@ licensing are in
 
 ```sh
 ./claimlib-controls              #  90
-./llm-panel-controls             # 721
+./llm-panel-controls             # 745
 ./panel-report-controls          # 353
 ./panel-triage-controls          #  27
 ./recall/aacr-upstream-controls  # 118

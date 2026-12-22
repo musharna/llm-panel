@@ -57,6 +57,7 @@ judge refusing.
 import argparse, concurrent.futures as cf, datetime, json, os, pathlib, re, shutil, subprocess, sys, time
 import atexit
 import base64
+import errno
 try:
     import fcntl                      # POSIX only; main() says so on Windows instead of a traceback
 except ImportError:                   # pragma: no cover
@@ -66,6 +67,7 @@ import hashlib
 import random
 import secrets
 import signal
+import stat
 import threading
 import tomllib
 import traceback
@@ -1081,17 +1083,17 @@ def tree_entries(root, skip=COPY_SKIP_DIRS):
                 yield r, e, "file" if e.is_file(follow_symlinks=False) else "special"
 
 
-def _link_inside(root, rel):
-    """The relative target to give a copied symlink, or None when it leads out of the tree or
-    to something the copy does not have."""
+def _link_inside(root, rel, hide=frozenset()):
+    """(target, why_not): the relative target to give a copied symlink, or None and the reason
+    when it leads out of the tree or to something the copy does not have."""
     real = os.path.realpath(os.path.join(root, rel))
     try:
         inner = pathlib.PurePath(real).relative_to(root)
     except ValueError:
-        return None
-    if any(p in COPY_SKIP_DIRS or looks_secret(p) for p in inner.parts):
-        return None
-    return os.path.relpath(real, os.path.join(root, os.path.dirname(rel)))
+        return None, "link out of the folder"
+    if any(p in COPY_SKIP_DIRS or looks_secret(p) or p.lower() in hide for p in inner.parts):
+        return None, "link to something not copied"
+    return os.path.relpath(real, os.path.join(root, os.path.dirname(rel))), None
 
 
 def copy_plan(repo):
@@ -1102,17 +1104,37 @@ def copy_plan(repo):
     for rel, e, kind in tree_entries(root):
         if kind == "file":
             try:
-                size += e.stat(follow_symlinks=False).st_size
-                n += 1
+                nbytes = e.stat(follow_symlinks=False).st_size
             except OSError:
+                nbytes = None
+            if nbytes is None or not os.access(e.path, os.R_OK):
                 out.append((rel, "unreadable"))
-        elif kind == "link" and _link_inside(root, rel) is None:
-            out.append((rel, "link out of the folder"))
+                continue
+            size += nbytes
+            n += 1
+        elif kind == "link":
+            why = _link_inside(root, rel)[1]
+            if why:
+                out.append((rel, why))
         elif kind in ("secret", "special", "unreadable"):
             out.append((rel or ".", {"secret": "named like a secret"}.get(kind, kind)))
         elif kind == "skipped":
             out.append((rel, "not copied"))
     return {"files": n, "bytes": size, "left_out": out}
+
+
+def _copy_file(src, dest):
+    """Copy one regular file, through descriptors: a file swapped for a link while the copy
+    runs is refused (ELOOP), never followed. Returns (size, mtime_ns) as written."""
+    with open(os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as a:
+        st = os.fstat(a.fileno())
+        mode = 0o600 | (st.st_mode & 0o100)
+        with open(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as b:
+            shutil.copyfileobj(a, b, 2 ** 20)
+            b.flush()
+            os.utime(b.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+            out = os.fstat(b.fileno())
+    return out.st_size, out.st_mtime_ns
 
 
 def stage_copy(repo, dest, hide=frozenset()):
@@ -1129,17 +1151,17 @@ def stage_copy(repo, dest, hide=frozenset()):
         if kind == "dir":
             os.mkdir(to, 0o700)
         elif kind == "link":
-            target = _link_inside(root, rel)
+            target = _link_inside(root, rel, hide)[0]
             if target is not None:
                 os.symlink(target, to)
         elif kind == "file":
             try:
-                shutil.copy2(e.path, to, follow_symlinks=False)
-            except (PermissionError, FileNotFoundError):
-                continue                      # unreadable (copy_plan named it), or just deleted
-            os.chmod(to, 0o600 | (os.stat(to).st_mode & 0o100))
-            st = os.lstat(to)
-            before[rel] = (st.st_size, st.st_mtime_ns)
+                before[rel] = _copy_file(e.path, to)
+            except OSError as err:
+                # Unreadable (copy_plan named it), just deleted, or just made a link. Anything
+                # else, a full disk above all, is a broken copy and has to stop the judge.
+                if err.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ELOOP):
+                    raise
     return before
 
 
@@ -1154,15 +1176,21 @@ def keep_judge_files(work, before, dest):
             continue
         if kind != "file" or rel.split(os.sep, 1)[0] == MATERIAL_DIRNAME:
             continue
-        st = e.stat(follow_symlinks=False)
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue                          # gone since the listing
         if before.get(rel) == (st.st_size, st.st_mtime_ns):
             continue
-        if kept >= KEEP_FILES or st.st_size > KEEP_EACH or total + st.st_size > KEEP_TOTAL:
+        if kept >= KEEP_FILES:
             dropped += 1
             continue
         try:
             with open(os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
-                data = fh.read(KEEP_EACH)
+                data = fh.read(KEEP_EACH + 1)
+            if len(data) > KEEP_EACH or total + len(data) > KEEP_TOTAL:
+                dropped += 1
+                continue
             to = pathlib.Path(dest) / rel
             to.parent.mkdir(parents=True, exist_ok=True)
             to.write_bytes(data)
@@ -1174,16 +1202,29 @@ def keep_judge_files(work, before, dest):
     return kept, dropped
 
 
+def _own_dir(path, dir_fd=None):
+    """chmod 0700 a directory a judge may have locked, never one a link leads to."""
+    flags = os.O_NOFOLLOW | os.O_DIRECTORY
+    try:
+        if hasattr(os, "O_PATH"):             # opens a directory of mode 000, then acts on IT
+            fd = os.open(path, flags | os.O_PATH, dir_fd=dir_fd)
+            try:
+                os.chmod(f"/proc/self/fd/{fd}", 0o700)
+            finally:
+                os.close(fd)
+        elif stat.S_ISDIR(os.stat(path, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            os.chmod(path, 0o700, dir_fd=dir_fd)
+    except OSError:
+        pass                                  # drop_copy reports a copy it could not delete
+
+
 def drop_copy(work):
-    """Delete a judge's copy, including directories the judge made unreadable."""
-    for d, dirs, _ in os.walk(work):
-        for x in dirs:
-            p = os.path.join(d, x)
-            if not os.path.islink(p):         # chmod follows links; the judge made these
-                try:
-                    os.chmod(p, 0o700)
-                except OSError:
-                    pass
+    """Delete a judge's copy, including directories (or the copy itself) the judge locked."""
+    _own_dir(work)
+    if os.path.isdir(work) and not os.path.islink(work):
+        for _, dirs, _, fd in os.fwalk(work):
+            for x in dirs:
+                _own_dir(x, fd)
     shutil.rmtree(work, ignore_errors=True)
     if os.path.lexists(work):
         sys.stderr.write(f"llm-panel: WARNING could not delete a judge's copy at {work}\n")
@@ -1193,26 +1234,39 @@ def python_roots(exe):
     """The directories a judge must be able to read to run `exe` with its packages.
 
     Raises ValueError when it does not run, or when reading it would mean reading $HOME."""
-    exe = os.path.abspath(os.path.expanduser(exe))
+    exe = os.path.expanduser(exe)
+    if os.sep not in exe:
+        exe = shutil.which(exe) or exe
+    exe = os.path.abspath(exe)
     try:
         p = subprocess.run([exe, "-I", "-c", "import json, sys; print(json.dumps("
                             "[sys.prefix, sys.base_prefix, sys.exec_prefix]))"],
                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-        roots = set(json.loads(p.stdout))
+        roots = json.loads(p.stdout)
+        if p.returncode or not (isinstance(roots, list) and all(isinstance(x, str) for x in roots)):
+            raise ValueError(f"exit {p.returncode}")
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         raise ValueError(f"{exe} did not run as a Python interpreter ({e})") from None
     home = os.path.realpath(os.path.expanduser("~"))
     out = set()
-    for root in roots:
+    for root in set(roots):
         real = os.path.realpath(root)
         if real == "/usr" or real.startswith("/usr/"):
             continue                          # every judge's sandbox has the system paths
         if home == real or home.startswith(real.rstrip("/") + "/"):
             raise ValueError(f"{exe} lives in {root}, which contains your home folder; use an "
                              f"environment in a directory of its own")
-        if re.search(r"[*?\[\]{}\n]", root):
+        if re.search(r"[*?\[\]{}\n]", root + real):
             raise ValueError(f"{root}: a sandbox rule cannot name a path with these characters")
         out |= {root, real}
+
+    def visible(p):
+        return any(p.startswith(d.rstrip("/") + "/") for d in ("/usr", *out))
+    if not visible(exe):                      # a link or launcher in ~/.local/bin, say
+        if not visible(os.path.realpath(exe)):
+            raise ValueError(f"{exe} starts a Python that lives elsewhere, and a judge could not "
+                             f"see the launcher; name the interpreter itself")
+        exe = os.path.realpath(exe)
     return exe, sorted(out)
 
 
@@ -1225,7 +1279,7 @@ def run_code_setup(judges, repo, where, python, max_gb):
                          f"{' and '.join(RUN_CODE_KINDS)} judges have a sandbox for it")
     exe, roots = python_roots(python) if python else (None, [])
     plan = copy_plan(repo)
-    if plan["bytes"] > max_gb * 2 ** 30:
+    if not plan["bytes"] <= max_gb * 2 ** 30:       # `not <=`: nan must refuse too
         raise ValueError(f"--run-code copies the folder once per judge, and {repo} holds "
                          f"{plan['bytes'] / 2 ** 30:.1f} GB (limit {max_gb:g}). Point --cwd at "
                          f"the part under review, or raise --copy-max-gb")
@@ -1248,7 +1302,8 @@ def run_code_brief(rc, kind):
     """What a judge with a copy is told, ahead of the question."""
     out = [f"{rel} ({why})" for rel, why in rc["plan"]["left_out"]]
     if kind == "agy":
-        out.append("any AGENTS.md, GEMINI.md or .agents/ (withheld)")
+        out.append("any AGENTS.md or GEMINI.md, any .agents, .agent or .gemini folder, and "
+                   "links to them (withheld)")
     py = (f"Python with the user's packages is {rc['python']}; plain `python3` has only the "
           f"standard library." if rc["python"] else "`python3` is the system's, with no "
           "packages added.")
@@ -1313,19 +1368,23 @@ def agy_masks(repo):
     """(bwrap args, names) hiding secret-named and instruction files in a tree mounted as is."""
     root = os.path.realpath(repo)
     hide, names = {}, []                     # relpath -> is it a directory
-    for rel, e, kind in tree_entries(root, skip={".git"}):
-        parts = pathlib.PurePath(rel).parts
-        if e is None or not (kind == "secret" or parts[-1].lower() in AGY_INSTRUCTIONS):
+    for rel, e, kind in tree_entries(root, skip=frozenset()):
+        if e is None or not (kind == "secret" or e.name.lower() in AGY_INSTRUCTIONS):
             continue
-        names.append(rel)
+        if any(hide.get(str(p)) for p in pathlib.PurePath(rel).parents):
+            continue                          # in a directory that is hidden whole
         if e.is_symlink():
             # A mount lands on a link's TARGET, so hide that (`AGENTS.md -> CLAUDE.md` is
-            # common). A target outside the tree is not in the box to begin with.
+            # common). A target outside the tree is not the reviewed project's file: it is
+            # either absent from the box or a system file.
             real = os.path.realpath(e.path)
             if real == root or not real.startswith(root + "/") or not os.path.exists(real):
                 continue
+            names.append(rel)
             rel = os.path.relpath(real, root)
+        names.append(rel)
         hide[rel] = os.path.isdir(os.path.join(root, rel))
+    names = list(dict.fromkeys(names))
     args = []
     for rel, isdir in sorted(hide.items()):
         # Nothing exists under a directory that is already hidden, so nothing can be mounted.
@@ -2133,19 +2192,19 @@ def ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
     work = copied = None
     if run_code and ROSTER[name][0] in RUN_CODE_KINDS:
         work = pathlib.Path(run_code["dir"]) / "copies" / f"{name}-{secrets.token_hex(4)}"
-        on_exit(shutil.rmtree, work, True)
-        copied = {}
+        on_exit(drop_copy, work)
+        copied = []                            # stage_copy's record, once the copy is whole
     try:
         res = _ask(name, prompt, repo, timeout, agent, session_file, keep_alive, peers,
                    live_path, effort, images, vision_check, material_dir, material_shared,
                    run_code if work else None, work, copied)
-        if work and work.is_dir():
+        if copied:
             keep = pathlib.Path(run_code["dir"]) / f"{name}.code"
             n = 2
             while keep.exists():               # the rebuttal round keeps its own
                 keep = keep.with_name(f"{name}.code-{n}")
                 n += 1
-            kept, dropped = keep_judge_files(work, copied, keep)
+            kept, dropped = keep_judge_files(work, copied[0], keep)
             res["meta"]["code"] = {"dir": str(keep) if kept else None, "files": kept,
                                    "not_kept": dropped}
     finally:
@@ -2187,6 +2246,12 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
         if _hidden:
             prompt = (f"These files exist but are withheld from you, so they open as empty "
                       f"or not at all: {_some(_hidden)}. Do not report that as a defect.\n\n---\n\n{prompt}")
+    # A shared prompt that was spilled names the file under `repo`. This judge sees the tree
+    # somewhere else, and would answer from the 2 KB excerpt with nothing marked wrong.
+    _host_dir = f"{repo}/{MATERIAL_DIRNAME}"
+    _seen_dir = (f"{BOX_TREE if kind == 'agy' else work}/{MATERIAL_DIRNAME}"
+                 if kind == "agy" or work else _host_dir)
+    prompt = prompt.replace(_host_dir, _seen_dir)
     if kind in CLI_KINDS and prompt.startswith("-"):
         prompt = "\n" + prompt
     if images and vision_check:
@@ -2221,9 +2286,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
             if material_dir is not None and material_shared and kind in CLI_KINDS:
                 try:
                     prompt = spill_material(prompt, material_dir, shared=True)
-                    # Name the file where THIS judge will find it.
-                    _seen = BOX_TREE if kind == "agy" else str(work or repo)
-                    prompt = prompt.replace(str(material_dir), f"{_seen}/{MATERIAL_DIRNAME}")
+                    prompt = prompt.replace(str(material_dir), _seen_dir)
                 except OSError as e:
                     # `_ask` promises never to raise: a judge's failure is data. mkdir and
                     # write_text raise on a read-only tree, or when .llm-panel-material
@@ -2251,7 +2314,7 @@ def _ask(name, prompt, repo, timeout, agent="panelist", session_file=None,
     try:
         if work:
             # After the spill above, so the copy has the material file in it.
-            copied.update(stage_copy(repo, work, AGY_INSTRUCTIONS if kind == "agy"
+            copied.append(stage_copy(repo, work, AGY_INSTRUCTIONS if kind == "agy"
                                      else frozenset()))
         roots = run_code["roots"] if run_code else []
         if kind == "agy":
@@ -3051,6 +3114,22 @@ REBUT_INSTRUCTIONS = (
 
 # New feature, not a bug fix: ROOT_CAUSE_OK
 # Filesystem writes below are read back live after a real run: # BOUNDARY_OK
+def code_note(r):
+    """The report's line on what a judge that could run code left behind, or nothing."""
+    code = (r["meta"].get("code") or {}) if r["status"] in ("ok", "incomplete") else {}
+    if not code:
+        return []
+    lost = (f"{code['not_kept']} more were not kept (limits: {KEEP_FILES} files, "
+            f"{KEEP_EACH // 2 ** 20} MB each, {KEEP_TOTAL // 2 ** 20} MB in all)"
+            if code["not_kept"] else "")
+    if code["dir"]:
+        return [f"_Could run code. The {code['files']} file(s) it wrote: `{code['dir']}`"
+                + (f"; {lost}" if lost else "") + "_", ""]
+    if lost:
+        return [f"_Could run code; {lost.replace(' more', ' file(s)')}._", ""]
+    return ["_Could run code; it left no files._", ""]
+
+
 def count_positions(text):
     """How many of each rebuttal label a judge used, one per line that starts with it.
 
@@ -3058,7 +3137,7 @@ def count_positions(text):
     judge's 57 positions because it wrote "MISSED \u2014 ..." rather than "MISSED: ...", and
     until 2026-12-21 a judge that wrote them as a bullet list was not counted at all. A bare
     hyphen after the label is excluded on purpose ("REJECT-worthy ...")."""
-    return {k: len(re.findall(rf"^\s*(?:[-*+]\s+)?\**{k}\**[^:\u2014\u2013]{{0,24}}?\s*[:\u2014\u2013]\s",
+    return {k: len(re.findall(rf"^\s*(?:[-*+]\s+)?\**{k}\**[^:\u2014\u2013\n]{{0,24}}?[:\u2014\u2013]\s",
                               text, re.M | re.I))
             for k in ("UPHOLD", "REJECT", "CONCEDE", "MISSED")}
 
@@ -3168,7 +3247,7 @@ def run_rebuttals(judges, results, prompt, repo, timeout, agent, rundir, log, li
            + ", ".join(f"Reviewer {letters[j]} = {j}" for j in answered), ""]
     for j in answered:
         r = rebuts[j]
-        out += [f"\n### {j} (Reviewer {letters[j]}) responds — {r['secs']}s", ""]
+        out += [f"\n### {j} (Reviewer {letters[j]}) responds — {r['secs']}s", "", *code_note(r)]
         # Mirror the main renderer. It used to print anything that was not ok/refused
         # as "our harness failed", so a rate-limited rebuttal was blamed on us and an
         # `incomplete` one had its partial text thrown away.
@@ -3499,7 +3578,7 @@ def _phase_record(r):
             "secs": r.get("secs") if isinstance(r.get("secs"), (int, float)) else None,
             "cost": meta.get("cost"), "billing": meta.get("billing"),
             "tokens": {"input": tok.get("input"), "output": tok.get("output")},
-            "note": meta.get("note")}
+            "note": meta.get("note"), "code": meta.get("code")}
 
 
 def _judge_record(name, r, rundir):
@@ -4799,7 +4878,7 @@ def main():
         die(f"cannot write the run directory {rundir}: {e.strerror or e}. Point "
             f"XDG_CACHE_HOME at somewhere writable.")
     if RUN_CODE:
-        RUN_CODE["dir"] = str(rundir)
+        RUN_CODE["dir"] = str(rundir.resolve())      # bwrap starts elsewhere
     # Whatever ends this process -- sys.exit, an exception, Ctrl-C -- the reviewed tree is
     # left as it was found and no judge keeps running on quota after we are gone.
     on_exit(_cleanup_material, repo)
@@ -4963,14 +5042,7 @@ def _after_round_one(a, judges, results, repo, rundir, stamp, sessions, _fp_befo
         note = cost_note(r["meta"])
         head = f"\n---\n\n## {j}  (`{model}`) — {r['secs']}s" + (f", {note}" if note else "")
         lines += [head, ""]
-        _code = (r["meta"].get("code") or {}) if r["status"] in ("ok", "incomplete") else {}
-        if _code.get("dir"):
-            lines += [f"_Could run code. The {_code['files']} file(s) it wrote: "
-                      f"`{_code['dir']}`"
-                      + (f" ({_code['not_kept']} more over the size limit were not kept)"
-                         if _code["not_kept"] else "") + "_", ""]
-        elif _code:
-            lines += ["_Could run code; it left no files._", ""]
+        lines += code_note(r)
         if r["status"] == "ok":
             lines += [r["text"], ""]
         elif r["status"] == "incomplete":
